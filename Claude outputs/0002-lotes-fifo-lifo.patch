@@ -1,0 +1,3297 @@
+From fafffc11ae8d5356e262edd9e71783f66f02d855 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Emiliano=20Santo=20Tom=C3=A1s?= <emilianost95@gmail.com>
+Date: Sun, 13 Sep 2026 18:12:34 +0000
+Subject: [PATCH] =?UTF-8?q?feat(lotes):=20inventario=20por=20lotes=20h?=
+ =?UTF-8?q?=C3=ADbrido=20con=20FIFO/LIFO,=20vencimientos=20y=20migraci?=
+ =?UTF-8?q?=C3=B3n=20segura?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Modelo (esquema v2, aditivo — un espacio v1 se lee igual y no pierde nada)
+- `Batch`: cantidad inicial/disponible, costo unitario, recepción, vencimiento
+  opcional, número del proveedor, referencia de compra y proveedor.
+- `StockMovement` extendido con `batchLines` y `totalCost`. Los movimientos
+  históricos sin lote siguen siendo válidos y se muestran igual.
+- Settings: `batchMethod` (FIFO/LIFO) y `expiryAlertDays`.
+
+Fuente de verdad del stock — híbrido gradual
+- Producto SIN lotes: `product.stock` manda, exactamente como antes.
+- Producto CON lotes: manda `suma(lote.availableQuantity)` y `product.stock`
+  se recalcula desde ahí; nunca se escribe a mano.
+- `findStockMismatches()` detecta cualquier camino que rompa esa regla y
+  Configuración lo muestra.
+
+batchService (puro, 31 tests)
+- FIFO/LIFO con desempate estable por correlativo.
+- `planConsumption()` calcula la salida completa ANTES de aplicar: si no
+  alcanza el stock devuelve `ok:false` y no se toca un solo lote.
+- Costo real de salida, utilidad bruta y valor de inventario a costo por lote.
+- Vencimientos con período de aviso configurable; un lote agotado no alerta.
+- Devoluciones al lote original o a un lote de devolución al costo actual.
+- Etiqueta interna LOT-AAAAMMDD-NNN reconocible por el lector.
+
+Migración
+- Opt-in desde Configuración. Crea un lote inicial con el stock y el costo
+  actuales, y valida el total antes y después: si no cuadra, no migra nada.
+
+Interfaz
+- Ficha de producto: sección Lotes en tarjetas (móvil primero), alta y edición.
+- Movimiento de stock: lote sugerido, desglose por lote y costo real de la
+  salida; el error de stock insuficiente viene del store, no de la UI.
+- Stock: alertas de lotes vencidos y por vencer.
+- Buscador: escanear el código del producto muestra el lote sugerido; escanear
+  una etiqueta LOT- abre directamente ese lote.
+- Configuración: FIFO/LIFO, días de aviso, estado y migración.
+
+Corrección adicional
+- `Card` no podía encogerse: con datos reales el ancho mínimo de "Actividad
+  reciente" estiraba la grilla y producía scroll horizontal a 320px. Se le
+  agregó `min-w-0` y `shrink-0` a la acción del encabezado.
+
+Verificación: build limpio, 87 tests, y recorrido en navegador a 320/375/414 px
+sin scroll horizontal ni errores de consola.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Hz1G3KJxZKrrEfzDB6Uivd
+---
+ src/components/GlobalSearch.tsx               |  54 +-
+ src/components/batches/BatchFormModal.tsx     | 243 +++++++
+ src/components/batches/ProductBatches.tsx     | 229 +++++++
+ .../products/ProductDetailModal.tsx           |  13 +-
+ src/components/stock/StockMovementModal.tsx   | 119 +++-
+ src/components/ui/Card.tsx                    |  10 +-
+ src/context/StoreContext.tsx                  | 341 ++++++++-
+ src/data/defaults.ts                          |   2 +
+ src/data/demoData.ts                          |  54 ++
+ src/pages/SettingsPage.tsx                    | 176 ++++-
+ src/pages/StockPage.tsx                       |  72 +-
+ src/services/__tests__/backupService.test.ts  |   1 +
+ src/services/__tests__/batchService.test.ts   | 384 +++++++++++
+ src/services/backupService.ts                 | 110 ++-
+ src/services/batchService.ts                  | 646 ++++++++++++++++++
+ src/storage/adapter.ts                        |  11 +-
+ src/storage/dataSource.ts                     |  13 +-
+ src/types/index.ts                            |  74 +-
+ 18 files changed, 2508 insertions(+), 44 deletions(-)
+ create mode 100644 src/components/batches/BatchFormModal.tsx
+ create mode 100644 src/components/batches/ProductBatches.tsx
+ create mode 100644 src/services/__tests__/batchService.test.ts
+ create mode 100644 src/services/batchService.ts
+
+diff --git a/src/components/GlobalSearch.tsx b/src/components/GlobalSearch.tsx
+index 4f279fa..dc76814 100644
+--- a/src/components/GlobalSearch.tsx
++++ b/src/components/GlobalSearch.tsx
+@@ -1,18 +1,33 @@
+ import { useEffect, useMemo, useRef, useState } from 'react';
+ import { Barcode, DollarSign, Package, Search, X } from 'lucide-react';
+ import { useProductViews } from '@/hooks/useProducts';
++import { useStore } from '@/context/StoreContext';
+ import { useProductActions } from '@/context/ProductActionsContext';
+ import { useCurrency } from '@/hooks/useCurrency';
+ import { matchesSearch } from '@/services/productService';
+ import { useDebounce } from '@/hooks/useDebounce';
++import {
++  batchMethodOf,
++  batchStatus,
++  describeExpiry,
++  expiryAlertDaysOf,
++  findBatchByLabel,
++  findBatchBySupplierNumber,
++  looksLikeBatchLabel,
++  suggestedBatch,
++} from '@/services/batchService';
++import { BatchStatusBadge } from '@/components/batches/ProductBatches';
+ import { formatNumber } from '@/utils/format';
+ 
+ const MAX_RESULTS = 8;
+ 
+ export function GlobalSearch() {
+   const products = useProductViews();
++  const { batches, settings } = useStore();
+   const { viewProduct, editPrice, editStock } = useProductActions();
+   const { money } = useCurrency();
++  const method = batchMethodOf(settings);
++  const alertDays = expiryAlertDaysOf(settings);
+ 
+   const [term, setTerm] = useState('');
+   const [open, setOpen] = useState(false);
+@@ -21,10 +36,26 @@ export function GlobalSearch() {
+   const containerRef = useRef<HTMLDivElement>(null);
+   const inputRef = useRef<HTMLInputElement>(null);
+ 
++  /**
++   * Lo que se escanea puede ser el código del producto o una etiqueta interna
++   * de lote (LOT-20260912-001). En el segundo caso se resuelve el lote y se
++   * muestra directo su producto, sin obligar a navegar por varias pantallas.
++   */
++  const scannedBatch = useMemo(() => {
++    const raw = debounced.trim();
++    if (!raw) return null;
++    if (looksLikeBatchLabel(raw)) return findBatchByLabel(batches, raw);
++    return findBatchBySupplierNumber(batches, raw);
++  }, [debounced, batches]);
++
+   const results = useMemo(() => {
+     if (!debounced.trim()) return [];
++    if (scannedBatch) {
++      const owner = products.find((p) => p.id === scannedBatch.productId);
++      if (owner) return [owner];
++    }
+     return products.filter((p) => matchesSearch(p, debounced)).slice(0, MAX_RESULTS);
+-  }, [products, debounced]);
++  }, [products, debounced, scannedBatch]);
+ 
+   useEffect(() => setActiveIndex(0), [debounced]);
+ 
+@@ -179,6 +210,27 @@ export function GlobalSearch() {
+                         </span>
+                       )}
+                     </span>
++                    {(() => {
++                      // Al escanear, lo primero que necesita ver el comerciante
++                      // es de qué lote tiene que sacar la mercadería.
++                      const lote =
++                        scannedBatch && scannedBatch.productId === product.id
++                          ? scannedBatch
++                          : suggestedBatch(batches, product.id, method);
++                      if (!lote) return null;
++                      return (
++                        <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
++                          <BatchStatusBadge status={batchStatus(lote, alertDays, new Date())} />
++                          <span>
++                            {scannedBatch && scannedBatch.productId === product.id
++                              ? `Lote ${lote.code}`
++                              : `Lote sugerido ${lote.code} (${method})`}{' '}
++                            · {formatNumber(lote.availableQuantity)} disp. · {money(lote.unitCost)} c/u
++                          </span>
++                          {lote.expiresAt && <span>· {describeExpiry(lote, alertDays, new Date())}</span>}
++                        </span>
++                      );
++                    })()}
+                   </span>
+                 </button>
+                 <button
+diff --git a/src/components/batches/BatchFormModal.tsx b/src/components/batches/BatchFormModal.tsx
+new file mode 100644
+index 0000000..91aa605
+--- /dev/null
++++ b/src/components/batches/BatchFormModal.tsx
+@@ -0,0 +1,243 @@
++import { useEffect, useState } from 'react';
++import { PackagePlus } from 'lucide-react';
++import { Modal } from '@/components/ui/Modal';
++import { Button } from '@/components/ui/Button';
++import { TextField } from '@/components/ui/Field';
++import { useStore } from '@/context/StoreContext';
++import { useToast } from '@/context/ToastContext';
++import { useCurrency } from '@/hooks/useCurrency';
++import { batchLabel } from '@/services/batchService';
++import { parseMoneyInput } from '@/utils/format';
++import type { Batch, Product } from '@/types';
++
++interface BatchFormModalProps {
++  open: boolean;
++  onClose: () => void;
++  product: Product | null;
++  /** Si viene, se edita ese lote en vez de crear uno nuevo. */
++  batch?: Batch | null;
++}
++
++/** Fecha de hoy en el formato que espera <input type="date">. */
++function todayInput(): string {
++  const d = new Date();
++  const pad = (n: number) => String(n).padStart(2, '0');
++  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
++}
++
++function toDateInput(iso?: string): string {
++  if (!iso) return '';
++  const d = new Date(iso);
++  if (Number.isNaN(d.getTime())) return '';
++  const pad = (n: number) => String(n).padStart(2, '0');
++  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
++}
++
++/** Fin del día local: un lote que vence hoy vale hasta el final de hoy. */
++function fromDateInput(value: string): string | undefined {
++  if (!value) return undefined;
++  const d = new Date(`${value}T23:59:59`);
++  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
++}
++
++export function BatchFormModal({ open, onClose, product, batch }: BatchFormModalProps) {
++  const { createBatch, updateBatch } = useStore();
++  const toast = useToast();
++  const { money } = useCurrency();
++  const editing = Boolean(batch);
++
++  const [quantity, setQuantity] = useState('');
++  const [unitCost, setUnitCost] = useState('');
++  const [receivedAt, setReceivedAt] = useState(todayInput());
++  const [expiresAt, setExpiresAt] = useState('');
++  const [supplierBatchNumber, setSupplierBatchNumber] = useState('');
++  const [purchaseReference, setPurchaseReference] = useState('');
++  const [errors, setErrors] = useState<Record<string, string>>({});
++
++  useEffect(() => {
++    if (!open) return;
++    if (batch) {
++      setQuantity(String(batch.availableQuantity));
++      setUnitCost(String(batch.unitCost));
++      setReceivedAt(toDateInput(batch.receivedAt));
++      setExpiresAt(toDateInput(batch.expiresAt));
++      setSupplierBatchNumber(batch.supplierBatchNumber ?? '');
++      setPurchaseReference(batch.purchaseReference ?? '');
++    } else {
++      setQuantity('');
++      setUnitCost(product ? String(product.purchasePrice) : '');
++      setReceivedAt(todayInput());
++      setExpiresAt('');
++      setSupplierBatchNumber('');
++      setPurchaseReference('');
++    }
++    setErrors({});
++  }, [open, batch, product]);
++
++  if (!product) return null;
++
++  const parsedQuantity = Number(quantity.replace(',', '.'));
++  const parsedCost = parseMoneyInput(unitCost);
++  const totalPreview =
++    Number.isFinite(parsedQuantity) && Number.isFinite(parsedCost) && parsedQuantity > 0
++      ? parsedQuantity * parsedCost
++      : 0;
++
++  const validate = (): boolean => {
++    const next: Record<string, string> = {};
++    if (!quantity.trim()) next.quantity = 'La cantidad es obligatoria.';
++    else if (!Number.isFinite(parsedQuantity) || parsedQuantity < 0) next.quantity = 'Ingresá una cantidad válida.';
++    else if (!editing && parsedQuantity <= 0) next.quantity = 'La cantidad debe ser mayor a 0.';
++    else if (parsedQuantity > 1_000_000) next.quantity = 'La cantidad es demasiado alta.';
++
++    if (!unitCost.trim()) next.unitCost = 'El costo es obligatorio.';
++    else if (!Number.isFinite(parsedCost) || parsedCost < 0) next.unitCost = 'Ingresá un costo válido.';
++    else if (parsedCost > 99_999_999) next.unitCost = 'El costo es demasiado alto.';
++
++    if (!receivedAt) next.receivedAt = 'La fecha de recepción es obligatoria.';
++    if (expiresAt && receivedAt && expiresAt < receivedAt) {
++      next.expiresAt = 'El vencimiento no puede ser anterior a la recepción.';
++    }
++
++    setErrors(next);
++    return Object.keys(next).length === 0;
++  };
++
++  const handleSubmit = (event: React.FormEvent) => {
++    event.preventDefault();
++    if (!validate()) return;
++
++    if (editing && batch) {
++      updateBatch(batch.id, {
++        availableQuantity: parsedQuantity,
++        unitCost: parsedCost,
++        receivedAt: fromDateInput(receivedAt) ?? batch.receivedAt,
++        expiresAt: fromDateInput(expiresAt),
++        supplierBatchNumber: supplierBatchNumber.trim() || undefined,
++        purchaseReference: purchaseReference.trim() || undefined,
++      });
++      toast.success('Lote actualizado', `${product.name} · ${batch.code}`);
++      onClose();
++      return;
++    }
++
++    const created = createBatch({
++      productId: product.id,
++      quantity: parsedQuantity,
++      unitCost: parsedCost,
++      receivedAt: fromDateInput(receivedAt),
++      expiresAt: fromDateInput(expiresAt),
++      supplierBatchNumber: supplierBatchNumber.trim() || undefined,
++      purchaseReference: purchaseReference.trim() || undefined,
++      supplierId: product.supplierId,
++    });
++
++    if (!created) {
++      toast.error('No se pudo crear el lote', 'Revisá la cantidad ingresada.');
++      return;
++    }
++    toast.success(
++      `Lote ${created.code} creado`,
++      `${product.name}: entraron ${created.initialQuantity} a ${money(created.unitCost)} c/u.`,
++    );
++    onClose();
++  };
++
++  return (
++    <Modal
++      open={open}
++      onClose={onClose}
++      size="md"
++      title={editing ? `Editar lote ${batch?.code}` : 'Ingresar lote'}
++      description={
++        editing
++          ? 'Corregí los datos del lote. El stock del producto se recalcula solo.'
++          : `${product.name} — cada ingreso queda como un lote aparte, con su propio costo.`
++      }
++      footer={
++        <>
++          <Button variant="secondary" onClick={onClose}>
++            Cancelar
++          </Button>
++          <Button
++            onClick={(e) => handleSubmit(e as unknown as React.FormEvent)}
++            icon={<PackagePlus className="h-4 w-4" />}
++          >
++            {editing ? 'Guardar cambios' : 'Ingresar lote'}
++          </Button>
++        </>
++      }
++    >
++      <form onSubmit={handleSubmit} className="space-y-4">
++        <div className="grid gap-4 sm:grid-cols-2">
++          <TextField
++            label={editing ? 'Cantidad disponible' : 'Cantidad que ingresa'}
++            inputMode="decimal"
++            required
++            value={quantity}
++            onChange={(e) => setQuantity(e.target.value)}
++            error={errors.quantity}
++            placeholder="Ej: 24"
++          />
++          <TextField
++            label="Costo por unidad"
++            inputMode="decimal"
++            required
++            value={unitCost}
++            onChange={(e) => setUnitCost(e.target.value)}
++            error={errors.unitCost}
++            hint={editing ? undefined : 'Se propone el costo actual del producto.'}
++            placeholder="Ej: 1000"
++          />
++          <TextField
++            label="Fecha de recepción"
++            type="date"
++            required
++            value={receivedAt}
++            onChange={(e) => setReceivedAt(e.target.value)}
++            error={errors.receivedAt}
++            hint="Es la que define el orden FIFO/LIFO."
++          />
++          <TextField
++            label="Vencimiento (opcional)"
++            type="date"
++            value={expiresAt}
++            onChange={(e) => setExpiresAt(e.target.value)}
++            error={errors.expiresAt}
++            hint="Dejalo vacío si el producto no vence."
++          />
++          <TextField
++            label="N° de lote del proveedor (opcional)"
++            value={supplierBatchNumber}
++            onChange={(e) => setSupplierBatchNumber(e.target.value)}
++            placeholder="El que viene impreso"
++          />
++          <TextField
++            label="Referencia de compra (opcional)"
++            value={purchaseReference}
++            onChange={(e) => setPurchaseReference(e.target.value)}
++            placeholder="Factura, guía, pedido…"
++          />
++        </div>
++
++        {totalPreview > 0 && (
++          <p className="rounded-xl bg-slate-50 px-3 py-2.5 text-sm text-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
++            Valor de este lote:{' '}
++            <strong className="tabular-nums">{money(totalPreview)}</strong>
++          </p>
++        )}
++
++        {editing && batch && (
++          <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
++            Etiqueta interna: <code className="font-mono">{batchLabel(batch)}</code> · Entró con{' '}
++            {batch.initialQuantity} unidades.
++          </p>
++        )}
++
++        <button type="submit" className="sr-only">
++          Guardar
++        </button>
++      </form>
++    </Modal>
++  );
++}
+diff --git a/src/components/batches/ProductBatches.tsx b/src/components/batches/ProductBatches.tsx
+new file mode 100644
+index 0000000..76a4cd4
+--- /dev/null
++++ b/src/components/batches/ProductBatches.tsx
+@@ -0,0 +1,229 @@
++import { useMemo, useState } from 'react';
++import { Boxes, PackagePlus, Pencil, Trash2 } from 'lucide-react';
++import { Badge } from '@/components/ui/Card';
++import { Button, IconButton } from '@/components/ui/Button';
++import { useStore } from '@/context/StoreContext';
++import { useConfirm } from '@/context/ConfirmContext';
++import { useToast } from '@/context/ToastContext';
++import { useCurrency } from '@/hooks/useCurrency';
++import { BatchFormModal } from './BatchFormModal';
++import {
++  BATCH_STATUS_ICON,
++  BATCH_STATUS_LABEL,
++  batchInventoryValueOf,
++  batchLabel,
++  batchMethodOf,
++  batchStatus,
++  batchStockOf,
++  consumptionOrder,
++  describeExpiry,
++  expiryAlertDaysOf,
++} from '@/services/batchService';
++import type { Batch, BatchStatus, Product } from '@/types';
++import { formatDate, formatNumber } from '@/utils/format';
++
++const STATUS_TONE: Record<BatchStatus, 'neutral' | 'success' | 'warning' | 'danger'> = {
++  vencido: 'danger',
++  'por-vencer': 'warning',
++  vigente: 'success',
++  'sin-vencimiento': 'neutral',
++  agotado: 'neutral',
++};
++
++/** Etiqueta de estado: icono + texto, nunca sólo color. */
++export function BatchStatusBadge({ status }: { status: BatchStatus }) {
++  return (
++    <Badge tone={STATUS_TONE[status]}>
++      <span aria-hidden>{BATCH_STATUS_ICON[status]}</span>
++      {BATCH_STATUS_LABEL[status]}
++    </Badge>
++  );
++}
++
++interface ProductBatchesProps {
++  product: Product;
++  /** Se muestra dentro de un modal: los diálogos se apilan bien igual. */
++  compact?: boolean;
++}
++
++/**
++ * Sección de lotes de un producto.
++ *
++ * En móvil son tarjetas, no una tabla que obligue a scrollear a lo ancho.
++ * El orden es el de consumo real según FIFO/LIFO, así el primero de la lista
++ * es siempre el que va a salir primero.
++ */
++export function ProductBatches({ product }: ProductBatchesProps) {
++  const { batches, settings, deleteBatch } = useStore();
++  const { money } = useCurrency();
++  const confirm = useConfirm();
++  const toast = useToast();
++
++  const [formOpen, setFormOpen] = useState(false);
++  const [editing, setEditing] = useState<Batch | null>(null);
++
++  const method = batchMethodOf(settings);
++  const alertDays = expiryAlertDaysOf(settings);
++
++  const own = useMemo(() => batches.filter((b) => b.productId === product.id), [batches, product.id]);
++  const ordered = useMemo(() => {
++    const activos = consumptionOrder(batches, product.id, method);
++    const agotados = own.filter((b) => b.availableQuantity <= 0);
++    return [...activos, ...agotados];
++  }, [batches, own, product.id, method]);
++
++  const totalStock = batchStockOf(batches, product.id);
++  const totalValue = batchInventoryValueOf(batches, product.id);
++
++  const openNew = () => {
++    setEditing(null);
++    setFormOpen(true);
++  };
++  const openEdit = (batch: Batch) => {
++    setEditing(batch);
++    setFormOpen(true);
++  };
++
++  const handleDelete = async (batch: Batch) => {
++    const confirmed = await confirm({
++      title: `Eliminar el lote ${batch.code}`,
++      message:
++        batch.availableQuantity > 0
++          ? `Este lote todavía tiene ${formatNumber(batch.availableQuantity)} unidades. Al eliminarlo, el stock de ${product.name} baja de ${formatNumber(totalStock)} a ${formatNumber(totalStock - batch.availableQuantity)}.\n\nSi lo que querés es corregir la cantidad, mejor editalo.`
++          : `El lote ${batch.code} ya está agotado. Se elimina sólo del historial de lotes.`,
++      confirmLabel: 'Sí, eliminar',
++      danger: true,
++    });
++    if (!confirmed) return;
++    deleteBatch(batch.id);
++    toast.success('Lote eliminado', `${product.name} · ${batch.code}`);
++  };
++
++  return (
++    <section>
++      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
++        <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
++          <Boxes className="h-3.5 w-3.5" aria-hidden />
++          Lotes
++          {own.length > 0 && (
++            <span className="font-normal normal-case tracking-normal">
++              · {formatNumber(totalStock)} en {ordered.filter((b) => b.availableQuantity > 0).length} lote
++              {ordered.filter((b) => b.availableQuantity > 0).length === 1 ? '' : 's'}
++            </span>
++          )}
++        </h3>
++        <Button size="sm" variant="secondary" onClick={openNew} icon={<PackagePlus className="h-4 w-4" />}>
++          Ingresar lote
++        </Button>
++      </div>
++
++      {own.length === 0 ? (
++        <p className="rounded-xl border border-dashed border-slate-300 px-3 py-4 text-center text-xs leading-relaxed text-slate-500 dark:border-slate-700 dark:text-slate-400">
++          Este producto todavía no usa lotes: su stock es un solo número ({formatNumber(product.stock)}).
++          <br />
++          Al ingresar el primer lote, el stock actual se conserva como <strong>lote inicial</strong> y a
++          partir de ahí podés seguir el costo y el vencimiento de cada tanda.
++        </p>
++      ) : (
++        <>
++          <ul className="space-y-2">
++            {ordered.map((batch, index) => {
++              const status = batchStatus(batch, alertDays, new Date());
++              const agotado = batch.availableQuantity <= 0;
++              return (
++                <li
++                  key={batch.id}
++                  className={`rounded-xl border p-3 ${
++                    agotado
++                      ? 'border-slate-200 bg-slate-50/60 opacity-70 dark:border-slate-800 dark:bg-slate-800/30'
++                      : status === 'vencido'
++                        ? 'border-red-300 bg-red-50/50 dark:border-red-900 dark:bg-red-950/20'
++                        : status === 'por-vencer'
++                          ? 'border-amber-300 bg-amber-50/50 dark:border-amber-900 dark:bg-amber-950/20'
++                          : 'border-slate-200 dark:border-slate-800'
++                  }`}
++                >
++                  <div className="flex flex-wrap items-start justify-between gap-2">
++                    <div className="min-w-0">
++                      <p className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
++                        Lote {batch.code}
++                        {!agotado && index === 0 && (
++                          <Badge tone="brand">Sale primero ({method})</Badge>
++                        )}
++                        <BatchStatusBadge status={status} />
++                      </p>
++                      <p className="mt-0.5 font-mono text-[11px] text-slate-400 dark:text-slate-500">
++                        {batchLabel(batch)}
++                        {batch.supplierBatchNumber ? ` · prov. ${batch.supplierBatchNumber}` : ''}
++                      </p>
++                    </div>
++                    <div className="flex shrink-0 gap-1">
++                      <IconButton label={`Editar lote ${batch.code}`} onClick={() => openEdit(batch)}>
++                        <Pencil className="h-4 w-4" aria-hidden />
++                      </IconButton>
++                      <IconButton
++                        label={`Eliminar lote ${batch.code}`}
++                        onClick={() => void handleDelete(batch)}
++                      >
++                        <Trash2 className="h-4 w-4" aria-hidden />
++                      </IconButton>
++                    </div>
++                  </div>
++
++                  <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-4">
++                    <div>
++                      <dt className="text-slate-500 dark:text-slate-400">Disponible</dt>
++                      <dd className="font-semibold tabular-nums text-slate-900 dark:text-slate-100">
++                        {formatNumber(batch.availableQuantity)}
++                        <span className="font-normal text-slate-400"> de {formatNumber(batch.initialQuantity)}</span>
++                      </dd>
++                    </div>
++                    <div>
++                      <dt className="text-slate-500 dark:text-slate-400">Costo</dt>
++                      <dd className="tabular-nums text-slate-800 dark:text-slate-200">{money(batch.unitCost)}</dd>
++                    </div>
++                    <div>
++                      <dt className="text-slate-500 dark:text-slate-400">Recepción</dt>
++                      <dd className="text-slate-800 dark:text-slate-200">{formatDate(batch.receivedAt)}</dd>
++                    </div>
++                    <div>
++                      <dt className="text-slate-500 dark:text-slate-400">Vencimiento</dt>
++                      <dd className="text-slate-800 dark:text-slate-200">
++                        {batch.expiresAt ? formatDate(batch.expiresAt) : '—'}
++                      </dd>
++                    </div>
++                  </dl>
++
++                  {!agotado && batch.expiresAt && (
++                    <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
++                      {describeExpiry(batch, alertDays, new Date())}
++                    </p>
++                  )}
++                  {batch.purchaseReference && (
++                    <p className="mt-1 text-xs text-slate-400 dark:text-slate-500">{batch.purchaseReference}</p>
++                  )}
++                </li>
++              );
++            })}
++          </ul>
++
++          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
++            Valor real del inventario de este producto:{' '}
++            <strong className="tabular-nums text-slate-700 dark:text-slate-200">{money(totalValue)}</strong>{' '}
++            — cada lote a su propio costo, no a un promedio.
++          </p>
++        </>
++      )}
++
++      <BatchFormModal
++        open={formOpen}
++        onClose={() => {
++          setFormOpen(false);
++          setEditing(null);
++        }}
++        product={product}
++        batch={editing}
++      />
++    </section>
++  );
++}
+diff --git a/src/components/products/ProductDetailModal.tsx b/src/components/products/ProductDetailModal.tsx
+index 6c1dbff..d9e8bd9 100644
+--- a/src/components/products/ProductDetailModal.tsx
++++ b/src/components/products/ProductDetailModal.tsx
+@@ -4,6 +4,7 @@ import { Modal } from '@/components/ui/Modal';
+ import { Button } from '@/components/ui/Button';
+ import { Badge, CategoryChip } from '@/components/ui/Card';
+ import { useStore } from '@/context/StoreContext';
++import { ProductBatches } from '@/components/batches/ProductBatches';
+ import { useCurrency } from '@/hooks/useCurrency';
+ import { toProductView } from '@/services/productService';
+ import { UNITS, type Product } from '@/types';
+@@ -30,7 +31,7 @@ export function ProductDetailModal({
+   onDuplicate,
+   onDelete,
+ }: ProductDetailModalProps) {
+-  const { categories, suppliers, priceHistoryFor, movementsFor } = useStore();
++  const { categories, suppliers, batches, priceHistoryFor, movementsFor } = useStore();
+   const { money } = useCurrency();
+ 
+   const view = useMemo(
+@@ -48,6 +49,9 @@ export function ProductDetailModal({
+ 
+   if (!product || !view) return null;
+ 
++  // Con lotes, el stock que se ve arriba es el que sale de ellos.
++  const conLotes = batches.some((b) => b.productId === product.id);
++
+   const unitLabel = UNITS.find((u) => u.value === product.unit)?.label ?? product.unit;
+ 
+   return (
+@@ -106,6 +110,11 @@ export function ProductDetailModal({
+             <p className="mt-1 text-xs font-medium text-brand-600 dark:text-brand-400">
+               Mínimo: {formatNumber(product.minStock)} · Tocá para ajustar
+             </p>
++            {conLotes && (
++              <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
++                Sale de la suma de sus lotes.
++              </p>
++            )}
+           </button>
+         </div>
+ 
+@@ -162,6 +171,8 @@ export function ProductDetailModal({
+           </div>
+         </dl>
+ 
++        <ProductBatches product={product} />
++
+         {prices.length > 0 && (
+           <section>
+             <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+diff --git a/src/components/stock/StockMovementModal.tsx b/src/components/stock/StockMovementModal.tsx
+index 6388a6e..36c7313 100644
+--- a/src/components/stock/StockMovementModal.tsx
++++ b/src/components/stock/StockMovementModal.tsx
+@@ -4,8 +4,19 @@ import { Modal } from '@/components/ui/Modal';
+ import { Button } from '@/components/ui/Button';
+ import { useStore } from '@/context/StoreContext';
+ import { useToast } from '@/context/ToastContext';
++import { useCurrency } from '@/hooks/useCurrency';
++import { BatchStatusBadge } from '@/components/batches/ProductBatches';
++import {
++  batchMethodOf,
++  batchStatus,
++  batchStockOf,
++  describeExpiry,
++  expiryAlertDaysOf,
++  planConsumption,
++  usesBatches,
++} from '@/services/batchService';
+ import { MOVEMENT_TYPES, type MovementType, type Product } from '@/types';
+-import { formatDateTime, formatNumber } from '@/utils/format';
++import { formatDate, formatDateTime, formatNumber } from '@/utils/format';
+ import { validateQuantityInput } from '@/utils/validation';
+ 
+ interface StockMovementModalProps {
+@@ -25,8 +36,11 @@ const MODE_LABEL: Record<Mode, string> = {
+ const QUICK_STEPS = [1, 5, 10, 20];
+ 
+ export function StockMovementModal({ open, onClose, product }: StockMovementModalProps) {
+-  const { registerMovement, movementsFor } = useStore();
++  const { registerMovement, movementsFor, batches, settings } = useStore();
+   const toast = useToast();
++  const { money } = useCurrency();
++  const method = batchMethodOf(settings);
++  const alertDays = expiryAlertDaysOf(settings);
+ 
+   const [mode, setMode] = useState<Mode>('sumar');
+   const [quantity, setQuantity] = useState('1');
+@@ -63,6 +77,25 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
+     return Math.max(0, parsed);
+   }, [product, quantity, mode]);
+ 
++  /* --- Lotes: qué va a salir y a qué costo --- */
++  const conLotes = product ? usesBatches(batches, product.id) : false;
++  const stockLotes = product && conLotes ? batchStockOf(batches, product.id) : 0;
++
++  const salida = useMemo(() => {
++    if (!product || !conLotes) return null;
++    const parsed = Number(quantity.replace(',', '.'));
++    if (!Number.isFinite(parsed) || parsed <= 0) return null;
++    const cantidad =
++      mode === 'restar' ? parsed : mode === 'fijar' && parsed < stockLotes ? stockLotes - parsed : 0;
++    if (cantidad <= 0) return null;
++    return planConsumption(batches, product.id, cantidad, method);
++  }, [product, conLotes, quantity, mode, stockLotes, batches, method]);
++
++  const loteSugerido = useMemo(() => {
++    if (!salida || salida.lines.length === 0) return null;
++    return batches.find((b) => b.id === salida.lines[0].batchId) ?? null;
++  }, [salida, batches]);
++
+   if (!product) return null;
+ 
+   const changeMode = (next: Mode) => {
+@@ -99,13 +132,17 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
+         onClose();
+         return;
+       }
+-      registerMovement({
++      const result = registerMovement({
+         productId: product.id,
+         type: 'ajuste',
+         quantity: Math.abs(parsed - product.stock),
+         absoluteStock: parsed,
+         note: note.trim() || undefined,
+       });
++      if (!result.ok) {
++        setError(result.error ?? 'No se pudo ajustar el stock.');
++        return;
++      }
+       toast.success('Stock ajustado', `${product.name}: ${product.stock} → ${parsed}`);
+       onClose();
+       return;
+@@ -117,21 +154,35 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
+       return;
+     }
+     if (mode === 'restar' && parsed.value > product.stock) {
+-      setError(`No podés descontar más de ${formatNumber(product.stock)} unidades.`);
++      setError(
++        `Stock insuficiente. Disponible: ${formatNumber(product.stock)}. Solicitado: ${formatNumber(parsed.value)}.`,
++      );
+       return;
+     }
+ 
+-    registerMovement({
++    const result = registerMovement({
+       productId: product.id,
+       type,
+       quantity: parsed.value,
+       note: note.trim() || undefined,
+     });
++    if (!result.ok) {
++      // El store ya validó contra los lotes: no se ejecutó nada.
++      setError(result.error ?? 'No se pudo registrar el movimiento.');
++      return;
++    }
+ 
+     const sign = mode === 'sumar' ? '+' : '-';
+     toast.success(
+       'Stock actualizado',
+-      `${product.name}: ${formatNumber(product.stock)} ${sign}${formatNumber(parsed.value)} → ${formatNumber(resulting)}`,
++      [
++        `${product.name}: ${formatNumber(product.stock)} ${sign}${formatNumber(parsed.value)} → ${formatNumber(result.resultingStock ?? resulting)}`,
++        result.totalCost !== undefined && result.totalCost > 0
++          ? `Costo de la mercadería: ${money(result.totalCost)}`
++          : '',
++      ]
++        .filter(Boolean)
++        .join(' · '),
+     );
+     onClose();
+   };
+@@ -289,6 +340,62 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
+           </div>
+         )}
+ 
++        {conLotes && (
++          <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
++            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
++              Lotes · método {method}
++            </p>
++
++            {salida === null ? (
++              <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
++                Este producto trabaja con lotes: {formatNumber(stockLotes)} unidades repartidas en sus
++                tandas. Al agregar stock se crea un lote nuevo con el costo actual; para cargar un costo o
++                un vencimiento distintos, usá <strong>Ingresar lote</strong> desde la ficha del producto.
++              </p>
++            ) : !salida.ok ? (
++              <p className="mt-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-800 dark:bg-red-950/50 dark:text-red-300">
++                Stock insuficiente. Disponible: {formatNumber(salida.available)}. Solicitado:{' '}
++                {formatNumber(salida.requested)}.
++              </p>
++            ) : (
++              <>
++                {loteSugerido && (
++                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
++                    <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
++                      Lote sugerido: {loteSugerido.code}
++                    </span>
++                    <BatchStatusBadge status={batchStatus(loteSugerido, alertDays, new Date())} />
++                    {loteSugerido.expiresAt && (
++                      <span className="text-xs text-slate-500 dark:text-slate-400">
++                        {formatDate(loteSugerido.expiresAt)} · {describeExpiry(loteSugerido, alertDays, new Date())}
++                      </span>
++                    )}
++                  </div>
++                )}
++                <ul className="mt-2 space-y-1 text-xs">
++                  {salida.lines.map((line) => (
++                    <li
++                      key={line.batchId}
++                      className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 dark:bg-slate-800/60"
++                    >
++                      <span className="text-slate-700 dark:text-slate-300">
++                        {formatNumber(line.quantity)} × lote {line.batchCode}
++                      </span>
++                      <span className="tabular-nums text-slate-500 dark:text-slate-400">
++                        {money(line.unitCost)} c/u
++                      </span>
++                    </li>
++                  ))}
++                </ul>
++                <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
++                  Costo real de esta salida:{' '}
++                  <strong className="tabular-nums">{money(salida.totalCost)}</strong>
++                </p>
++              </>
++            )}
++          </div>
++        )}
++
+         <div className="flex flex-col gap-1.5">
+           <label htmlFor="note" className="text-sm font-medium text-slate-700 dark:text-slate-300">
+             Nota (opcional)
+diff --git a/src/components/ui/Card.tsx b/src/components/ui/Card.tsx
+index 90eac80..ae7cab3 100644
+--- a/src/components/ui/Card.tsx
++++ b/src/components/ui/Card.tsx
+@@ -12,7 +12,13 @@ export function Card({ children, className = '', as: Tag = 'div', ...rest }: Car
+   return (
+     <Tag
+       {...rest}
+-      className={`rounded-2xl border border-slate-200 bg-white shadow-card dark:border-slate-800 dark:bg-slate-900 ${className}`}
++      /*
++       * `min-w-0`: una tarjeta nunca debe estirar a su contenedor. Sin esto,
++       * dentro de una grilla el ancho mínimo del contenido (un título con
++       * `truncate`, una fila que no envuelve) empuja la columna y aparece
++       * scroll horizontal en pantallas chicas.
++       */
++      className={`min-w-0 rounded-2xl border border-slate-200 bg-white shadow-card dark:border-slate-800 dark:bg-slate-900 ${className}`}
+     >
+       {children}
+     </Tag>
+@@ -36,7 +42,7 @@ export function CardHeader({ title, subtitle, action, icon }: CardHeaderProps) {
+           {subtitle && <p className="truncate text-xs text-slate-500 dark:text-slate-400">{subtitle}</p>}
+         </div>
+       </div>
+-      {action}
++      {action && <div className="shrink-0">{action}</div>}
+     </div>
+   );
+ }
+diff --git a/src/context/StoreContext.tsx b/src/context/StoreContext.tsx
+index 519ba60..dd1b7fd 100644
+--- a/src/context/StoreContext.tsx
++++ b/src/context/StoreContext.tsx
+@@ -11,6 +11,7 @@ import {
+ import type {
+   ActivityKind,
+   ActivityLog,
++  Batch,
+   Category,
+   DatabaseSnapshot,
+   MovementType,
+@@ -33,6 +34,21 @@ import {
+   type ImportPlan,
+ } from '@/services/importPlanner';
+ import { mergeSnapshots, type MergeConflictPolicy } from '@/services/backupService';
++import {
++  applyConsumption,
++  applyReturn,
++  batchMethodOf,
++  batchStockOf,
++  buildBatch,
++  buildInitialBatches,
++  describeShortfall,
++  findStockMismatches,
++  planConsumption,
++  planReturn,
++  syncProductStock,
++  usesBatches,
++  type NewBatchInput,
++} from '@/services/batchService';
+ 
+ /** Datos que la UI envía para crear/editar un producto (sin ids ni fechas). */
+ export type ProductInput = Omit<Product, 'id' | 'createdAt' | 'updatedAt'>;
+@@ -55,10 +71,30 @@ export interface MergeSummary {
+   kept: number;
+ }
+ 
++export interface MovementResult {
++  ok: boolean;
++  /** Mensaje listo para mostrarle al usuario cuando `ok` es false. */
++  error?: string;
++  /** Costo real de la mercadería movida, si el producto usa lotes. */
++  totalCost?: number;
++  previousStock?: number;
++  resultingStock?: number;
++}
++
++export interface MigrationResult {
++  ok: boolean;
++  created: number;
++  units: number;
++  /** Descuadres detectados DESPUÉS de migrar. Si hay, la migración se aborta. */
++  mismatches: number;
++  error?: string;
++}
++
+ interface StoreState {
+   products: Product[];
+   categories: Category[];
+   suppliers: Supplier[];
++  batches: Batch[];
+   movements: StockMovement[];
+   priceChanges: PriceChange[];
+   activity: ActivityLog[];
+@@ -75,6 +111,14 @@ interface StoreActions {
+   deleteProduct: (id: string) => void;
+   duplicateProduct: (id: string) => Product | null;
+   updateSalePrice: (id: string, newPrice: number) => void;
++  /**
++   * Registra un movimiento de stock.
++   *
++   * Si el producto trabaja con lotes, la operación se PLANIFICA completa
++   * (qué sale de qué lote y a qué costo) y sólo entonces se aplica: nunca
++   * queda un lote descontado y otro sin descontar. Si no alcanza el stock,
++   * devuelve `ok: false` y no toca nada.
++   */
+   registerMovement: (args: {
+     productId: string;
+     type: MovementType;
+@@ -82,7 +126,18 @@ interface StoreActions {
+     /** Sólo para 'ajuste': valor absoluto al que se fija el stock. */
+     absoluteStock?: number;
+     note?: string;
+-  }) => void;
++    /** Datos del lote a crear, en las entradas de productos con lotes. */
++    batch?: Omit<NewBatchInput, 'productId' | 'quantity'>;
++    /** Devoluciones: lote del que salió originalmente, si se conoce. */
++    originalBatchId?: string;
++  }) => MovementResult;
++  /** Crea un lote nuevo (ingreso de mercadería) y actualiza el stock. */
++  createBatch: (input: NewBatchInput) => Batch | null;
++  /** Edita los datos descriptivos de un lote. La cantidad se ajusta con cuidado. */
++  updateBatch: (id: string, patch: Partial<Omit<Batch, 'id' | 'productId' | 'createdAt'>>) => void;
++  deleteBatch: (id: string) => void;
++  /** Activa lotes sobre el stock que ya existe. Devuelve el resultado de la migración. */
++  migrateToBatches: (productIds?: string[]) => MigrationResult;
+   createCategory: (input: Partial<CategoryInput> & { name: string }) => Category;
+   updateCategory: (id: string, input: Partial<CategoryInput>) => void;
+   deleteCategory: (id: string) => void;
+@@ -132,6 +187,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+   const [products, setProducts] = useState<Product[]>([]);
+   const [categories, setCategories] = useState<Category[]>([]);
+   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
++  const [batches, setBatches] = useState<Batch[]>([]);
+   const [movements, setMovements] = useState<StockMovement[]>([]);
+   const [priceChanges, setPriceChanges] = useState<PriceChange[]>([]);
+   const [activity, setActivity] = useState<ActivityLog[]>([]);
+@@ -154,6 +210,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+     setProducts(snapshot.products);
+     setCategories(snapshot.categories);
+     setSuppliers(snapshot.suppliers);
++    // Un snapshot v1 no trae lotes: se hidrata vacío y los productos siguen
++    // funcionando con su `stock` de siempre.
++    setBatches(snapshot.batches ?? []);
+     setMovements(snapshot.movements);
+     setPriceChanges(snapshot.priceChanges);
+     setActivity(snapshot.activity);
+@@ -217,6 +276,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+   useEffect(() => {
+     if (hydrated.current && canPersist.current) void dataSource.saveSuppliers(suppliers);
+   }, [suppliers]);
++  useEffect(() => {
++    if (hydrated.current && canPersist.current) void dataSource.saveBatches(batches);
++  }, [batches]);
+   useEffect(() => {
+     if (hydrated.current && canPersist.current) void dataSource.saveMovements(movements);
+   }, [movements]);
+@@ -251,6 +313,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+     setPriceChanges((prev) => [change, ...prev].slice(0, MAX_PRICE_CHANGES));
+   }, []);
+ 
++  /** Mensaje de actividad de un movimiento, en las palabras del usuario. */
++  const logMovement = useCallback(
++    (type: MovementType, productName: string, quantity: number, resulting: number, productId: string) => {
++      const message =
++        type === 'entrada'
++          ? `Se agregaron ${quantity} unidades de ${productName}`
++          : type === 'venta'
++            ? `Se vendieron ${quantity} unidades de ${productName}`
++            : type === 'devolucion'
++              ? `Se registró una devolución de ${quantity} unidades de ${productName}`
++              : `Se ajustó el stock de ${productName} a ${resulting}`;
++      log('stock.movimiento', message, productId);
++    },
++    [log],
++  );
++
+   /* ------------------------------------------------------------------ */
+   /* Productos                                                           */
+   /* ------------------------------------------------------------------ */
+@@ -391,29 +469,114 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+   /* Stock                                                               */
+   /* ------------------------------------------------------------------ */
+   const registerMovement = useCallback<StoreActions['registerMovement']>(
+-    ({ productId, type, quantity, absoluteStock, note }) => {
++    ({ productId, type, quantity, absoluteStock, note, batch: batchInput, originalBatchId }) => {
+       const product = products.find((p) => p.id === productId);
+-      if (!product) return;
++      if (!product) return { ok: false, error: 'No se encontró el producto.' };
+ 
+       const date = nowISO();
+-      const previousStock = product.stock;
++      const method = batchMethodOf(settings);
++      const withBatches = usesBatches(batches, productId);
++
++      // Con lotes, el stock del que se parte es el de los lotes: es la fuente
++      // de verdad para esos productos.
++      const previousStock = withBatches ? batchStockOf(batches, productId) : product.stock;
++
+       let resultingStock: number;
+       if (type === 'ajuste') {
+         resultingStock = Math.max(0, absoluteStock ?? previousStock);
+       } else if (type === 'venta') {
+-        resultingStock = Math.max(0, previousStock - quantity);
++        resultingStock = previousStock - quantity;
+       } else {
+         resultingStock = previousStock + quantity;
+       }
+ 
+-      if (resultingStock === previousStock && type === 'ajuste') return;
++      if (resultingStock === previousStock) {
++        return { ok: true, previousStock, resultingStock, totalCost: 0 };
++      }
+ 
+-      const realQuantity = type === 'ajuste' ? Math.abs(resultingStock - previousStock) : quantity;
++      /* ---------------- Sin lotes: comportamiento de siempre ---------------- */
++      if (!withBatches) {
++        // Nunca stock negativo, igual que antes.
++        const safeResulting = Math.max(0, resultingStock);
++        const realQuantity =
++          type === 'ajuste' ? Math.abs(safeResulting - previousStock) : quantity;
+ 
++        setProducts((prev) =>
++          prev.map((p) => (p.id === productId ? { ...p, stock: safeResulting, updatedAt: date } : p)),
++        );
++        pushMovement({
++          id: createId('mov'),
++          productId,
++          productName: product.name,
++          type,
++          quantity: realQuantity,
++          previousStock,
++          resultingStock: safeResulting,
++          note,
++          date,
++          createdAt: date,
++          updatedAt: date,
++        });
++        logMovement(type, product.name, realQuantity, safeResulting, productId);
++        return { ok: true, previousStock, resultingStock: safeResulting };
++      }
++
++      /* ---------------- Con lotes: planificar y recién ahí aplicar ---------- */
++      const isExit = resultingStock < previousStock;
++      let nextBatches = batches;
++      let lines: StockMovement['batchLines'] = undefined;
++      let totalCost: number | undefined;
++
++      if (isExit) {
++        const salida = previousStock - resultingStock;
++        const plan = planConsumption(batches, productId, salida, method);
++        if (!plan.ok) {
++          // No se ejecuta nada parcialmente: o sale completo o no sale.
++          return { ok: false, error: describeShortfall(plan), previousStock };
++        }
++        nextBatches = applyConsumption(batches, plan, date);
++        lines = plan.lines;
++        totalCost = plan.totalCost;
++      } else if (type === 'devolucion') {
++        const plan = planReturn(batches, product, resultingStock - previousStock, date, originalBatchId);
++        if (!plan.ok) return { ok: false, error: 'No se pudo registrar la devolución.', previousStock };
++        nextBatches = applyReturn(batches, plan, date);
++        lines = plan.lines;
++        totalCost = plan.totalCost;
++      } else {
++        // Entrada o ajuste hacia arriba: entra mercadería nueva, entra en un
++        // lote propio. Dos compras a distinto costo no se promedian.
++        const entrada = resultingStock - previousStock;
++        const nuevo = buildBatch(
++          batches,
++          {
++            productId,
++            quantity: entrada,
++            unitCost: batchInput?.unitCost ?? product.purchasePrice,
++            receivedAt: batchInput?.receivedAt,
++            expiresAt: batchInput?.expiresAt,
++            supplierBatchNumber: batchInput?.supplierBatchNumber,
++            purchaseReference:
++              batchInput?.purchaseReference ?? (type === 'ajuste' ? 'Ajuste de inventario' : undefined),
++            supplierId: batchInput?.supplierId ?? product.supplierId,
++          },
++          date,
++        );
++        nextBatches = [...batches, nuevo];
++        lines = [
++          { batchId: nuevo.id, batchCode: nuevo.code, quantity: entrada, unitCost: nuevo.unitCost },
++        ];
++        totalCost = Math.round(entrada * nuevo.unitCost * 100) / 100;
++      }
++
++      // El stock del producto se deriva de los lotes, nunca se escribe a mano.
++      const finalStock = batchStockOf(nextBatches, productId);
++      const realQuantity = Math.abs(finalStock - previousStock);
++
++      setBatches(nextBatches);
+       setProducts((prev) =>
+-        prev.map((p) => (p.id === productId ? { ...p, stock: resultingStock, updatedAt: date } : p)),
++        prev.map((p) => (p.id === productId ? { ...p, stock: finalStock, updatedAt: date } : p)),
+       );
+-
+       pushMovement({
+         id: createId('mov'),
+         productId,
+@@ -421,24 +584,135 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+         type,
+         quantity: realQuantity,
+         previousStock,
+-        resultingStock,
++        resultingStock: finalStock,
+         note,
+         date,
++        batchLines: lines,
++        totalCost,
+         createdAt: date,
+         updatedAt: date,
+       });
++      logMovement(type, product.name, realQuantity, finalStock, productId);
++      return { ok: true, previousStock, resultingStock: finalStock, totalCost };
++    },
++    [products, batches, settings, logMovement, pushMovement],
++  );
+ 
+-      const message =
+-        type === 'entrada'
+-          ? `Se agregaron ${realQuantity} unidades de ${product.name}`
+-          : type === 'venta'
+-            ? `Se vendieron ${realQuantity} unidades de ${product.name}`
+-            : type === 'devolucion'
+-              ? `Se registró una devolución de ${realQuantity} unidades de ${product.name}`
+-              : `Se ajustó el stock de ${product.name} a ${resultingStock}`;
+-      log('stock.movimiento', message, productId);
++  /* ------------------------------------------------------------------ */
++  /* Lotes                                                               */
++  /* ------------------------------------------------------------------ */
++  const createBatch = useCallback<StoreActions['createBatch']>(
++    (input) => {
++      const product = products.find((p) => p.id === input.productId);
++      if (!product) return null;
++      if (!Number.isFinite(input.quantity) || input.quantity <= 0) return null;
++
++      const date = nowISO();
++      const previousStock = usesBatches(batches, input.productId)
++        ? batchStockOf(batches, input.productId)
++        : product.stock;
++
++      // Primer lote de un producto que ya tenía stock: ese stock previo se
++      // conserva en un lote inicial para que no desaparezca al activar lotes.
++      const seed = usesBatches(batches, input.productId)
++        ? batches
++        : [...batches, ...buildInitialBatches([product], batches, date, [product.id])];
++
++      const nuevo = buildBatch(seed, input, date);
++      const nextBatches = [...seed, nuevo];
++      const finalStock = batchStockOf(nextBatches, input.productId);
++
++      setBatches(nextBatches);
++      setProducts((prev) =>
++        prev.map((p) => (p.id === input.productId ? { ...p, stock: finalStock, updatedAt: date } : p)),
++      );
++      pushMovement({
++        id: createId('mov'),
++        productId: input.productId,
++        productName: product.name,
++        type: 'entrada',
++        quantity: Math.abs(finalStock - previousStock),
++        previousStock,
++        resultingStock: finalStock,
++        note: `Ingreso del lote ${nuevo.code}`,
++        date,
++        batchLines: [
++          { batchId: nuevo.id, batchCode: nuevo.code, quantity: nuevo.initialQuantity, unitCost: nuevo.unitCost },
++        ],
++        totalCost: Math.round(nuevo.initialQuantity * nuevo.unitCost * 100) / 100,
++        createdAt: date,
++        updatedAt: date,
++      });
++      log('lote.creado', `Se creó el lote ${nuevo.code} de ${product.name}`, nuevo.id);
++      return nuevo;
++    },
++    [products, batches, log, pushMovement],
++  );
++
++  const updateBatch = useCallback<StoreActions['updateBatch']>(
++    (id, patch) => {
++      const date = nowISO();
++      const current = batches.find((b) => b.id === id);
++      if (!current) return;
++
++      const nextBatches = batches.map((b) => (b.id === id ? { ...b, ...patch, updatedAt: date } : b));
++      setBatches(nextBatches);
++      // Si cambió la cantidad disponible, el stock del producto la sigue.
++      setProducts((prev) => syncProductStock(prev, nextBatches, date));
++      log('lote.editado', `Se editó el lote ${current.code}`, id);
++    },
++    [batches, log],
++  );
++
++  const deleteBatch = useCallback<StoreActions['deleteBatch']>(
++    (id) => {
++      const date = nowISO();
++      const current = batches.find((b) => b.id === id);
++      if (!current) return;
++      const nextBatches = batches.filter((b) => b.id !== id);
++      setBatches(nextBatches);
++      setProducts((prev) => syncProductStock(prev, nextBatches, date));
++      log('lote.eliminado', `Se eliminó el lote ${current.code}`, id);
+     },
+-    [products, log, pushMovement],
++    [batches, log],
++  );
++
++  /**
++   * Activa lotes sobre el stock que ya existía.
++   *
++   * Después de crear los lotes iniciales compara el stock viejo contra la suma
++   * de los lotes. Si no coinciden, NO aplica nada y devuelve el error: es
++   * preferible no migrar a migrar mal.
++   */
++  const migrateToBatches = useCallback<StoreActions['migrateToBatches']>(
++    (productIds) => {
++      const date = nowISO();
++      const created = buildInitialBatches(products, batches, date, productIds);
++      if (created.length === 0) {
++        return { ok: true, created: 0, units: 0, mismatches: 0 };
++      }
++
++      const nextBatches = [...batches, ...created];
++      const mismatches = findStockMismatches(products, nextBatches);
++      if (mismatches.length > 0) {
++        return {
++          ok: false,
++          created: 0,
++          units: 0,
++          mismatches: mismatches.length,
++          error: `La migración se detuvo: ${mismatches.length} producto(s) quedarían con el stock descuadrado (por ejemplo ${mismatches[0].productName}: ${mismatches[0].productStock} vs ${mismatches[0].batchStock}). No se modificó nada.`,
++        };
++      }
++
++      const units = created.reduce((sum, b) => sum + b.initialQuantity, 0);
++      setBatches(nextBatches);
++      log(
++        'lotes.migrados',
++        `Se activaron lotes en ${created.length} producto${created.length === 1 ? '' : 's'} (${units} unidades)`,
++      );
++      return { ok: true, created: created.length, units, mismatches: 0 };
++    },
++    [products, batches, log],
+   );
+ 
+   /* ------------------------------------------------------------------ */
+@@ -867,6 +1141,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+         products,
+         categories,
+         suppliers,
++        batches,
+         movements,
+         priceChanges,
+         activity,
+@@ -880,7 +1155,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+       );
+       return { created, updated, kept };
+     },
+-    [products, categories, suppliers, movements, priceChanges, activity, settings, applySnapshot, log],
++    [
++      products,
++      categories,
++      suppliers,
++      batches,
++      movements,
++      priceChanges,
++      activity,
++      settings,
++      applySnapshot,
++      log,
++    ],
+   );
+ 
+   const getSnapshot = useCallback<StoreActions['getSnapshot']>(
+@@ -890,12 +1176,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+       products,
+       categories,
+       suppliers,
++      batches,
+       movements,
+       priceChanges,
+       activity,
+       settings,
+     }),
+-    [products, categories, suppliers, movements, priceChanges, activity, settings],
++    [products, categories, suppliers, batches, movements, priceChanges, activity, settings],
+   );
+ 
+   const priceHistoryFor = useCallback(
+@@ -913,6 +1200,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+       products,
+       categories,
+       suppliers,
++      batches,
+       movements,
+       priceChanges,
+       activity,
+@@ -926,6 +1214,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+       duplicateProduct,
+       updateSalePrice,
+       registerMovement,
++      createBatch,
++      updateBatch,
++      deleteBatch,
++      migrateToBatches,
+       applyBulkPriceUpdate,
+       applyBulkMinStock,
+       createCategory,
+@@ -951,6 +1243,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+       products,
+       categories,
+       suppliers,
++      batches,
+       movements,
+       priceChanges,
+       activity,
+@@ -963,6 +1256,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
+       duplicateProduct,
+       updateSalePrice,
+       registerMovement,
++      createBatch,
++      updateBatch,
++      deleteBatch,
++      migrateToBatches,
+       applyBulkPriceUpdate,
+       applyBulkMinStock,
+       createCategory,
+diff --git a/src/data/defaults.ts b/src/data/defaults.ts
+index fd4f80d..c280bfd 100644
+--- a/src/data/defaults.ts
++++ b/src/data/defaults.ts
+@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS: Settings = {
+   defaultMinStock: 5,
+   lowStockAlerts: true,
+   confirmBeforeDelete: true,
++  batchMethod: 'FIFO',
++  expiryAlertDays: 7,
+   updatedAt: new Date(0).toISOString(),
+ };
+ 
+diff --git a/src/data/demoData.ts b/src/data/demoData.ts
+index f737680..e1fd544 100644
+--- a/src/data/demoData.ts
++++ b/src/data/demoData.ts
+@@ -1,5 +1,6 @@
+ import type {
+   ActivityLog,
++  Batch,
+   Category,
+   DatabaseSnapshot,
+   PriceChange,
+@@ -245,12 +246,64 @@ export function buildDemoSnapshot(): DatabaseSnapshot {
+     })),
+   ].sort((a, b) => b.date.localeCompare(a.date));
+ 
++  /**
++   * Lotes de demostración.
++   *
++   * Se generan a partir del stock real de cada producto y se parten en dos
++   * tandas, así la suma de los lotes SIEMPRE coincide con `product.stock`:
++   * la demo no puede mostrar el inventario descuadrado.
++   */
++  const batchSeed: Array<{ productId: string; split: number; costFactor: number; expiryDays?: number }> = [
++    // Perecederos: uno por vencer y otro con más plazo.
++    { productId: 'prd_leche', split: 0.4, costFactor: 0.92, expiryDays: 4 },
++    { productId: 'prd_yogurt', split: 0.5, costFactor: 0.9, expiryDays: -2 }, // vencido a propósito
++    { productId: 'prd_queso', split: 0.5, costFactor: 0.95, expiryDays: 20 },
++    // No perecederos: sólo cambia el costo entre tandas.
++    { productId: 'prd_arroz_1k', split: 0.5, costFactor: 0.88 },
++    { productId: 'prd_cola_15', split: 0.35, costFactor: 0.9 },
++  ];
++
++  const batches: Batch[] = [];
++  for (const seed of batchSeed) {
++    const product = byId.get(seed.productId);
++    if (!product || product.stock <= 0) continue;
++
++    const primera = Math.max(1, Math.round(product.stock * seed.split));
++    const segunda = product.stock - primera;
++    const tandas = segunda > 0 ? [primera, segunda] : [primera];
++
++    tandas.forEach((cantidad, i) => {
++      const recibido = daysAgo(20 - i * 9, 10);
++      const vence =
++        seed.expiryDays === undefined
++          ? undefined
++          : daysAgo(-(seed.expiryDays + i * 14), 23);
++      batches.push({
++        id: createId('lot'),
++        productId: product.id,
++        code: `#${String(i + 1).padStart(3, '0')}`,
++        initialQuantity: cantidad,
++        availableQuantity: cantidad,
++        // La primera tanda entró más barata que la última: es lo que hace
++        // que FIFO y LIFO den costos distintos y se note la diferencia.
++        unitCost: Math.round(product.purchasePrice * (i === 0 ? seed.costFactor : 1)),
++        receivedAt: recibido,
++        expiresAt: vence,
++        supplierId: product.supplierId,
++        purchaseReference: `Compra ${i === 0 ? 'anterior' : 'reciente'}`,
++        createdAt: recibido,
++        updatedAt: recibido,
++      });
++    });
++  }
++
+   return {
+     version: SCHEMA_VERSION,
+     exportedAt: new Date().toISOString(),
+     products,
+     categories,
+     suppliers,
++    batches,
+     movements: movements.sort((a, b) => b.date.localeCompare(a.date)),
+     priceChanges: priceChanges.sort((a, b) => b.date.localeCompare(a.date)),
+     activity,
+@@ -267,6 +320,7 @@ export function buildEmptySnapshot(): DatabaseSnapshot {
+     products: [],
+     categories: CATEGORY_SEED.map((c) => ({ ...c, createdAt: now, updatedAt: now })),
+     suppliers: [],
++    batches: [],
+     movements: [],
+     priceChanges: [],
+     activity: [],
+diff --git a/src/pages/SettingsPage.tsx b/src/pages/SettingsPage.tsx
+index 4f863b8..d27b7de 100644
+--- a/src/pages/SettingsPage.tsx
++++ b/src/pages/SettingsPage.tsx
+@@ -1,6 +1,7 @@
+ import { useMemo, useRef, useState } from 'react';
+ import {
+   AlertTriangle,
++  Boxes,
+   CheckCircle2,
+   Database,
+   Download,
+@@ -40,7 +41,14 @@ import {
+   readFileAsText,
+   timestampedFilename,
+ } from '@/utils/file';
+-import { CURRENCIES, type CurrencyCode, type ThemeMode } from '@/types';
++import {
++  BATCH_METHODS,
++  CURRENCIES,
++  type BatchMethod,
++  type CurrencyCode,
++  type ThemeMode,
++} from '@/types';
++import { findStockMismatches, previewMigration } from '@/services/batchService';
+ import { formatDateTime } from '@/utils/format';
+ 
+ const THEMES: { value: ThemeMode; label: string; icon: typeof Sun }[] = [
+@@ -57,6 +65,8 @@ export function SettingsPage() {
+     categories,
+     suppliers,
+     movements,
++    batches,
++    migrateToBatches,
+     getSnapshot,
+     restoreSnapshot,
+     mergeSnapshot,
+@@ -78,6 +88,49 @@ export function SettingsPage() {
+   const [conflictPolicy, setConflictPolicy] = useState<MergeConflictPolicy>('usar-respaldo');
+   const backupInputRef = useRef<HTMLInputElement>(null);
+ 
++  /** Estado del inventario por lotes. Se calcula sin tocar nada. */
++  const batchOverview = useMemo(() => {
++    const conLotes = new Set(batches.map((b) => b.productId));
++    return {
++      migration: previewMigration(products, batches),
++      withBatches: products.filter((p) => conLotes.has(p.id)).length,
++      mismatches: findStockMismatches(products, batches),
++    };
++  }, [products, batches]);
++
++  const handleMigrateBatches = async () => {
++    const { migration } = batchOverview;
++    if (migration.toMigrate === 0) {
++      toast.info('No hay nada que migrar', 'Todos los productos con stock ya tienen lotes.');
++      return;
++    }
++    const confirmed = await confirm({
++      title: 'Activar lotes en el catálogo',
++      message: [
++        `Se va a crear un lote inicial en ${migration.toMigrate} producto${migration.toMigrate === 1 ? '' : 's'}, con las ${migration.totalUnits} unidades que ya tenés y su costo de compra actual.`,
++        migration.withoutCost > 0
++          ? `\n${migration.withoutCost} producto${migration.withoutCost === 1 ? '' : 's'} no tiene${migration.withoutCost === 1 ? '' : 'n'} costo de compra cargado: su lote inicial va a quedar con costo 0 y lo vas a poder corregir después.`
++          : '',
++        '\nNo se pierde stock: si las cantidades no cuadraran, la migración se cancela sola y no se modifica nada.',
++        '\n\nAntes de seguir, descargá un respaldo desde esta misma pantalla.',
++      ]
++        .filter(Boolean)
++        .join(''),
++      confirmLabel: `Sí, activar en ${migration.toMigrate}`,
++    });
++    if (!confirmed) return;
++
++    const result = migrateToBatches();
++    if (!result.ok) {
++      toast.error('Migración cancelada', result.error ?? 'No se modificó nada.');
++      return;
++    }
++    toast.success(
++      'Lotes activados',
++      `${result.created} producto${result.created === 1 ? '' : 's'} · ${result.units} unidades migradas.`,
++    );
++  };
++
+   /** Qué pasaría al fusionar. Se calcula sin tocar nada. */
+   const mergePreview = useMemo(() => {
+     if (!restoreResult?.ok || !restoreResult.snapshot) return null;
+@@ -352,6 +405,127 @@ export function SettingsPage() {
+         </div>
+       </Card>
+ 
++      <Card>
++        <CardHeader
++          title="Inventario por lotes"
++          subtitle={
++            batchOverview.withBatches > 0
++              ? `${batchOverview.withBatches} de ${products.length} productos trabajan con lotes`
++              : 'Seguí el costo y el vencimiento de cada tanda que entra'
++          }
++          icon={<Boxes className="h-4 w-4" aria-hidden />}
++        />
++        <div className="space-y-4 p-4 sm:p-5">
++          <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
++            Un lote es una tanda concreta que entró a un costo concreto. Con lotes, la aplicación sabe
++            de dónde sale cada unidad que vendés y cuánto te costó de verdad. Es opcional y se activa
++            producto por producto: los que no usan lotes siguen funcionando exactamente igual que antes.
++          </p>
++
++          <fieldset>
++            <legend className="mb-2 text-sm font-medium text-slate-700 dark:text-slate-300">
++              Método de salida de inventario
++            </legend>
++            <div className="grid gap-2 sm:grid-cols-2">
++              {BATCH_METHODS.map((m) => {
++                const active = settings.batchMethod === m.value;
++                return (
++                  <button
++                    key={m.value}
++                    type="button"
++                    onClick={() => updateSettings({ batchMethod: m.value as BatchMethod })}
++                    aria-pressed={active}
++                    className={`rounded-xl border p-3 text-left transition focus-ring ${
++                      active
++                        ? 'border-brand-600 bg-brand-50 dark:border-brand-500 dark:bg-brand-950/50'
++                        : 'border-slate-300 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800'
++                    }`}
++                  >
++                    <span className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
++                      <span
++                        aria-hidden
++                        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 ${
++                          active ? 'border-brand-600 dark:border-brand-400' : 'border-slate-400 dark:border-slate-600'
++                        }`}
++                      >
++                        {active && <span className="h-2 w-2 rounded-full bg-brand-600 dark:bg-brand-400" />}
++                      </span>
++                      {m.label}
++                    </span>
++                    <span className="mt-1 block text-xs leading-relaxed text-slate-500 dark:text-slate-400">
++                      {m.help}
++                    </span>
++                  </button>
++                );
++              })}
++            </div>
++            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
++              Cambiar el método no modifica los lotes que ya existen: sólo cambia el orden en que van a
++              salir de acá en adelante.
++            </p>
++          </fieldset>
++
++          <TextField
++            label="Avisar cuando a un lote le falten"
++            inputMode="numeric"
++            value={String(settings.expiryAlertDays)}
++            onChange={(e) => {
++              const value = Number(e.target.value.replace(/[^\d]/g, ''));
++              updateSettings({ expiryAlertDays: Number.isFinite(value) ? Math.min(365, value) : 7 });
++            }}
++            hint="Días de anticipación para marcar un lote como «por vencer». Los productos sin fecha de vencimiento no generan avisos."
++          />
++
++          {batchOverview.mismatches.length > 0 && (
++            <div className="rounded-xl bg-red-50 px-3 py-2.5 text-sm text-red-800 dark:bg-red-950/50 dark:text-red-300">
++              <p className="flex items-center gap-2 font-semibold">
++                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
++                {batchOverview.mismatches.length} producto
++                {batchOverview.mismatches.length === 1 ? '' : 's'} con el stock descuadrado
++              </p>
++              <ul className="mt-1.5 space-y-0.5 text-xs">
++                {batchOverview.mismatches.slice(0, 5).map((m) => (
++                  <li key={m.productId}>
++                    {m.productName}: producto {m.productStock} vs lotes {m.batchStock}
++                  </li>
++                ))}
++              </ul>
++              <p className="mt-1.5 text-xs">
++                Contame esto: es un problema que hay que corregir en el código, no algo que tengas que
++                arreglar a mano.
++              </p>
++            </div>
++          )}
++
++          <div className="rounded-xl bg-slate-50 px-4 py-3 dark:bg-slate-800/60">
++            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
++              Activar lotes sobre el stock que ya tenés
++            </p>
++            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
++              {batchOverview.migration.toMigrate > 0 ? (
++                <>
++                  {batchOverview.migration.toMigrate} producto
++                  {batchOverview.migration.toMigrate === 1 ? '' : 's'} con stock ({batchOverview.migration.totalUnits}{' '}
++                  unidades) recibirían un <strong>lote inicial</strong> con su costo actual. Se valida que
++                  las cantidades coincidan antes y después: si algo no cuadra, no se migra nada.
++                </>
++              ) : (
++                'Todos los productos con stock ya tienen lotes. No queda nada por migrar.'
++              )}
++            </p>
++            <Button
++              className="mt-3"
++              variant="secondary"
++              disabled={batchOverview.migration.toMigrate === 0}
++              onClick={() => void handleMigrateBatches()}
++              icon={<Boxes className="h-4 w-4" />}
++            >
++              Activar lotes en todo el catálogo
++            </Button>
++          </div>
++        </div>
++      </Card>
++
+       <Card>
+         <CardHeader
+           title="Importar y exportar"
+diff --git a/src/pages/StockPage.tsx b/src/pages/StockPage.tsx
+index 82b80fb..b1bd033 100644
+--- a/src/pages/StockPage.tsx
++++ b/src/pages/StockPage.tsx
+@@ -1,5 +1,5 @@
+ import { useMemo, useState } from 'react';
+-import { AlertTriangle, ArrowRight, CheckCircle2, PackageX, Search } from 'lucide-react';
++import { AlertTriangle, ArrowRight, Boxes, CheckCircle2, PackageX, Search } from 'lucide-react';
+ import { Card, CardHeader } from '@/components/ui/Card';
+ import { Button } from '@/components/ui/Button';
+ import { EmptyState } from '@/components/ui/EmptyState';
+@@ -10,7 +10,14 @@ import { useProductActions } from '@/context/ProductActionsContext';
+ import { useDashboardData } from '@/hooks/useProducts';
+ import { useDebounce } from '@/hooks/useDebounce';
+ import { MOVEMENT_TYPES, type MovementType } from '@/types';
+-import { formatDateTime, formatNumber, normalizeText } from '@/utils/format';
++import {
++  batchMethodOf,
++  describeExpiry,
++  expiryAlertDaysOf,
++  getExpiryOverview,
++} from '@/services/batchService';
++import { BatchStatusBadge } from '@/components/batches/ProductBatches';
++import { formatDate, formatDateTime, formatNumber, normalizeText } from '@/utils/format';
+ 
+ type Tab = 'alertas' | 'movimientos';
+ 
+@@ -22,10 +29,15 @@ const TYPE_TONE: Record<MovementType, string> = {
+ };
+ 
+ export function StockPage() {
+-  const { loading, movements } = useStore();
+-  const { editStock } = useProductActions();
++  const { loading, movements, batches, products, settings } = useStore();
++  const { editStock, viewProduct } = useProductActions();
+   const { lowStock, outOfStock, stats } = useDashboardData();
+ 
++  const alertDays = expiryAlertDaysOf(settings);
++  const method = batchMethodOf(settings);
++  const expiry = useMemo(() => getExpiryOverview(batches, alertDays), [batches, alertDays]);
++  const productById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
++
+   const [tab, setTab] = useState<Tab>('alertas');
+   const [typeFilter, setTypeFilter] = useState<MovementType | 'todos'>('todos');
+   const [search, setSearch] = useState('');
+@@ -51,7 +63,9 @@ export function StockPage() {
+           Stock y alertas
+         </h1>
+         <p className="text-sm text-slate-500 dark:text-slate-400">
+-          {stats.outOfStockCount} sin stock · {stats.lowStockCount} por debajo del mínimo ·{' '}
++          {stats.outOfStockCount} sin stock · {stats.lowStockCount} por debajo del mínimo
++          {expiry.expired.length > 0 ? ` · ${expiry.expired.length} lote${expiry.expired.length === 1 ? '' : 's'} vencido${expiry.expired.length === 1 ? '' : 's'}` : ''}
++          {expiry.expiringSoon.length > 0 ? ` · ${expiry.expiringSoon.length} por vencer` : ''} ·{' '}
+           {movements.length} movimientos registrados
+         </p>
+       </div>
+@@ -86,6 +100,54 @@ export function StockPage() {
+ 
+       {tab === 'alertas' ? (
+         <div className="space-y-4">
++          {(expiry.expired.length > 0 || expiry.expiringSoon.length > 0) && (
++            <Card>
++              <CardHeader
++                title="Lotes por vencimiento"
++                subtitle={`Aviso configurado a ${alertDays} día${alertDays === 1 ? '' : 's'} · método ${method}`}
++                icon={<Boxes className="h-4 w-4" aria-hidden />}
++              />
++              <ul className="divide-y divide-slate-200 dark:divide-slate-800">
++                {[...expiry.expired, ...expiry.expiringSoon].slice(0, 12).map((batch) => {
++                  const product = productById.get(batch.productId);
++                  const vencido = (batch.expiresAt ?? '') < new Date().toISOString();
++                  return (
++                    <li key={batch.id}>
++                      <button
++                        type="button"
++                        onClick={() => product && viewProduct(product)}
++                        disabled={!product}
++                        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 focus-ring disabled:cursor-default dark:hover:bg-slate-800/60 sm:px-5"
++                      >
++                        <span className="min-w-0">
++                          <span className="block truncate text-sm font-medium text-slate-900 dark:text-slate-100">
++                            {product?.name ?? 'Producto eliminado'}
++                          </span>
++                          <span className="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
++                            Lote {batch.code} · {formatNumber(batch.availableQuantity)} unidades ·{' '}
++                            {batch.expiresAt ? formatDate(batch.expiresAt) : '—'}
++                          </span>
++                        </span>
++                        <span className="flex shrink-0 flex-col items-end gap-1">
++                          <BatchStatusBadge status={vencido ? 'vencido' : 'por-vencer'} />
++                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
++                            {describeExpiry(batch, alertDays)}
++                          </span>
++                        </span>
++                      </button>
++                    </li>
++                  );
++                })}
++              </ul>
++              {expiry.expired.length + expiry.expiringSoon.length > 12 && (
++                <p className="border-t border-slate-200 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400 sm:px-5">
++                  Se muestran los 12 más urgentes de{' '}
++                  {expiry.expired.length + expiry.expiringSoon.length}.
++                </p>
++              )}
++            </Card>
++          )}
++
+           <Card data-tour="alertas-stock">
+             <CardHeader
+               title="Sin stock"
+diff --git a/src/services/__tests__/backupService.test.ts b/src/services/__tests__/backupService.test.ts
+index 9d26620..55c9a3b 100644
+--- a/src/services/__tests__/backupService.test.ts
++++ b/src/services/__tests__/backupService.test.ts
+@@ -46,6 +46,7 @@ function snapshot(over: Partial<DatabaseSnapshot> = {}): DatabaseSnapshot {
+     products: [],
+     categories: [],
+     suppliers: [],
++    batches: [],
+     movements: [],
+     priceChanges: [],
+     activity: [],
+diff --git a/src/services/__tests__/batchService.test.ts b/src/services/__tests__/batchService.test.ts
+new file mode 100644
+index 0000000..74d48fc
+--- /dev/null
++++ b/src/services/__tests__/batchService.test.ts
+@@ -0,0 +1,384 @@
++import { describe, expect, it } from 'vitest';
++import type { Batch, Product } from '@/types';
++import {
++  applyConsumption,
++  applyReturn,
++  batchInventoryValueOf,
++  batchLabel,
++  batchStatus,
++  batchStockOf,
++  buildBatch,
++  buildInitialBatches,
++  consumptionOrder,
++  daysUntilExpiry,
++  describeShortfall,
++  findBatchByLabel,
++  findStockMismatches,
++  getExpiryOverview,
++  grossProfitFrom,
++  looksLikeBatchLabel,
++  nextBatchCode,
++  planConsumption,
++  planReturn,
++  previewMigration,
++  sortForConsumption,
++  suggestedBatch,
++  syncProductStock,
++  usesBatches,
++} from '../batchService';
++
++const HOY = new Date('2026-09-13T12:00:00.000Z');
++
++function iso(daysFromToday: number): string {
++  const d = new Date(HOY);
++  d.setDate(d.getDate() + daysFromToday);
++  return d.toISOString();
++}
++
++function product(over: Partial<Product> = {}): Product {
++  return {
++    id: 'p1',
++    name: 'Arroz 1 kg',
++    barcode: '7801234567890',
++    categoryId: null,
++    supplierId: null,
++    purchasePrice: 1000,
++    salePrice: 1450,
++    stock: 10,
++    minStock: 2,
++    unit: 'unidad',
++    createdAt: iso(-60),
++    updatedAt: iso(-60),
++    ...over,
++  };
++}
++
++function batch(over: Partial<Batch> = {}): Batch {
++  const received = over.receivedAt ?? iso(-10);
++  return {
++    id: 'lot-a',
++    productId: 'p1',
++    code: '#001',
++    initialQuantity: 10,
++    availableQuantity: 10,
++    unitCost: 1000,
++    receivedAt: received,
++    supplierId: null,
++    createdAt: received,
++    updatedAt: received,
++    ...over,
++  };
++}
++
++/** Los dos lotes del enunciado: A más viejo y barato, B más nuevo y caro. */
++const LOTE_A = batch({ id: 'A', code: '#001', availableQuantity: 10, initialQuantity: 10, unitCost: 1000, receivedAt: iso(-2) });
++const LOTE_B = batch({ id: 'B', code: '#002', availableQuantity: 10, initialQuantity: 10, unitCost: 1200, receivedAt: iso(-1) });
++
++/* ================================================================== */
++
++describe('Caso 1 — un solo lote', () => {
++  it('stock 10, venta 3 → queda 7', () => {
++    const lotes = [batch({ availableQuantity: 10 })];
++    const plan = planConsumption(lotes, 'p1', 3, 'FIFO');
++    expect(plan.ok).toBe(true);
++    const after = applyConsumption(lotes, plan, iso(0));
++    expect(batchStockOf(after, 'p1')).toBe(7);
++    expect(plan.totalCost).toBe(3000);
++  });
++});
++
++describe('Caso 2 — FIFO', () => {
++  const lotes = [LOTE_A, LOTE_B];
++
++  it('venta de 12 deja A en 0 y B en 8', () => {
++    const plan = planConsumption(lotes, 'p1', 12, 'FIFO');
++    expect(plan.ok).toBe(true);
++    const after = applyConsumption(lotes, plan, iso(0));
++    expect(after.find((b) => b.id === 'A')!.availableQuantity).toBe(0);
++    expect(after.find((b) => b.id === 'B')!.availableQuantity).toBe(8);
++  });
++
++  it('el costo es 10×1000 + 2×1200 = 12.400', () => {
++    const plan = planConsumption(lotes, 'p1', 12, 'FIFO');
++    expect(plan.totalCost).toBe(12_400);
++    expect(plan.lines).toEqual([
++      { batchId: 'A', batchCode: '#001', quantity: 10, unitCost: 1000 },
++      { batchId: 'B', batchCode: '#002', quantity: 2, unitCost: 1200 },
++    ]);
++  });
++});
++
++describe('Caso 3 — LIFO', () => {
++  const lotes = [LOTE_A, LOTE_B];
++
++  it('venta de 12 deja B en 0 y A en 8', () => {
++    const plan = planConsumption(lotes, 'p1', 12, 'LIFO');
++    const after = applyConsumption(lotes, plan, iso(0));
++    expect(after.find((b) => b.id === 'B')!.availableQuantity).toBe(0);
++    expect(after.find((b) => b.id === 'A')!.availableQuantity).toBe(8);
++  });
++
++  it('el costo es 10×1200 + 2×1000 = 14.000', () => {
++    const plan = planConsumption(lotes, 'p1', 12, 'LIFO');
++    expect(plan.totalCost).toBe(14_000);
++  });
++});
++
++describe('Caso 4 — vencimiento', () => {
++  it('marca vencido, por vencer y vigente según los días configurados', () => {
++    const vencido = batch({ id: 'v', expiresAt: iso(-1) });
++    const porVencer = batch({ id: 'pv', expiresAt: iso(3) });
++    const vigente = batch({ id: 'ok', expiresAt: iso(60) });
++    const sinFecha = batch({ id: 'sf' });
++
++    expect(batchStatus(vencido, 7, HOY)).toBe('vencido');
++    expect(batchStatus(porVencer, 7, HOY)).toBe('por-vencer');
++    expect(batchStatus(vigente, 7, HOY)).toBe('vigente');
++    expect(batchStatus(sinFecha, 7, HOY)).toBe('sin-vencimiento');
++  });
++
++  it('el período de aviso es configurable', () => {
++    const b = batch({ expiresAt: iso(10) });
++    expect(batchStatus(b, 7, HOY)).toBe('vigente');
++    expect(batchStatus(b, 15, HOY)).toBe('por-vencer');
++  });
++
++  it('un lote agotado no genera alerta aunque esté vencido', () => {
++    const b = batch({ availableQuantity: 0, expiresAt: iso(-5) });
++    expect(batchStatus(b, 7, HOY)).toBe('agotado');
++    expect(getExpiryOverview([b], 7, HOY).expired).toHaveLength(0);
++  });
++
++  it('el resumen cuenta lotes y unidades', () => {
++    const overview = getExpiryOverview(
++      [
++        batch({ id: '1', availableQuantity: 4, expiresAt: iso(-1) }),
++        batch({ id: '2', availableQuantity: 6, expiresAt: iso(2) }),
++        batch({ id: '3', availableQuantity: 9, expiresAt: iso(90) }),
++      ],
++      7,
++      HOY,
++    );
++    expect(overview.expired).toHaveLength(1);
++    expect(overview.expiredUnits).toBe(4);
++    expect(overview.expiringSoon).toHaveLength(1);
++    expect(overview.expiringSoonUnits).toBe(6);
++  });
++
++  it('cuenta bien los días que faltan', () => {
++    expect(daysUntilExpiry(batch({ expiresAt: iso(7) }), HOY)).toBe(7);
++    expect(daysUntilExpiry(batch({ expiresAt: iso(-3) }), HOY)).toBe(-3);
++    expect(daysUntilExpiry(batch({}), HOY)).toBeNull();
++  });
++});
++
++describe('Caso 5 — stock insuficiente', () => {
++  it('pedir 20 cuando hay 12 no ejecuta nada', () => {
++    const lotes = [batch({ availableQuantity: 12 })];
++    const plan = planConsumption(lotes, 'p1', 20, 'FIFO');
++    expect(plan.ok).toBe(false);
++    expect(plan.available).toBe(12);
++    expect(plan.requested).toBe(20);
++    expect(plan.shortfall).toBe(8);
++    // Ni una línea: no hay ejecución parcial.
++    expect(plan.lines).toEqual([]);
++    expect(applyConsumption(lotes, plan, iso(0))).toBe(lotes);
++    expect(describeShortfall(plan)).toContain('Disponible: 12');
++    expect(describeShortfall(plan)).toContain('Solicitado: 20');
++  });
++
++  it('nunca deja un lote en negativo', () => {
++    const lotes = [LOTE_A, LOTE_B];
++    const plan = planConsumption(lotes, 'p1', 25, 'FIFO');
++    expect(plan.ok).toBe(false);
++    const after = applyConsumption(lotes, plan, iso(0));
++    expect(after.every((b) => b.availableQuantity >= 0)).toBe(true);
++    expect(batchStockOf(after, 'p1')).toBe(20);
++  });
++});
++
++describe('Caso 6 — producto sin lotes históricos', () => {
++  it('sigue funcionando y no pierde stock', () => {
++    const p = product({ stock: 50 });
++    expect(usesBatches([], p.id)).toBe(false);
++    // syncProductStock no toca a los productos sin lotes.
++    expect(syncProductStock([p], [], iso(0))[0].stock).toBe(50);
++    // Y no puede haber descuadre donde no hay lotes.
++    expect(findStockMismatches([p], [])).toEqual([]);
++  });
++
++  it('al migrar conserva exactamente las unidades que había', () => {
++    const productos = [product({ id: 'p1', stock: 50, purchasePrice: 800 }), product({ id: 'p2', stock: 0 })];
++    const preview = previewMigration(productos, []);
++    expect(preview.toMigrate).toBe(1);
++    expect(preview.totalUnits).toBe(50);
++
++    const creados = buildInitialBatches(productos, [], iso(0));
++    expect(creados).toHaveLength(1);
++    expect(creados[0].initialQuantity).toBe(50);
++    expect(creados[0].unitCost).toBe(800);
++    expect(creados[0].isInitial).toBe(true);
++    // El stock antes y después coincide: es la validación que exige la migración.
++    expect(batchStockOf(creados, 'p1')).toBe(50);
++    expect(findStockMismatches(productos, creados)).toEqual([]);
++  });
++
++  it('no vuelve a migrar un producto que ya tiene lotes', () => {
++    const productos = [product({ id: 'p1', stock: 10 })];
++    const existentes = [batch({ productId: 'p1', availableQuantity: 10 })];
++    expect(buildInitialBatches(productos, existentes, iso(0))).toHaveLength(0);
++    expect(previewMigration(productos, existentes).toMigrate).toBe(0);
++  });
++});
++
++describe('Caso 7 — código de barras y etiqueta de lote', () => {
++  it('sugiere el lote correcto según el método', () => {
++    const lotes = [LOTE_A, LOTE_B];
++    expect(suggestedBatch(lotes, 'p1', 'FIFO')?.id).toBe('A');
++    expect(suggestedBatch(lotes, 'p1', 'LIFO')?.id).toBe('B');
++  });
++
++  it('ignora los lotes agotados al sugerir', () => {
++    const lotes = [{ ...LOTE_A, availableQuantity: 0 }, LOTE_B];
++    expect(suggestedBatch(lotes, 'p1', 'FIFO')?.id).toBe('B');
++  });
++
++  it('devuelve null si el producto no tiene lotes disponibles', () => {
++    expect(suggestedBatch([], 'p1', 'FIFO')).toBeNull();
++  });
++
++  it('reconoce una etiqueta interna de lote y encuentra el lote', () => {
++    const b = batch({ id: 'x', code: '#007', receivedAt: '2026-09-12T10:00:00.000Z' });
++    const label = batchLabel(b);
++    expect(label).toBe('LOT-20260912-007');
++    expect(looksLikeBatchLabel(label)).toBe(true);
++    expect(looksLikeBatchLabel('7801234567890')).toBe(false);
++    expect(findBatchByLabel([b], label)?.id).toBe('x');
++  });
++});
++
++describe('Caso 8 — múltiples lotes', () => {
++  const tres = [
++    batch({ id: '1', code: '#001', availableQuantity: 5, unitCost: 900, receivedAt: iso(-30) }),
++    batch({ id: '2', code: '#002', availableQuantity: 5, unitCost: 1000, receivedAt: iso(-20) }),
++    batch({ id: '3', code: '#003', availableQuantity: 5, unitCost: 1100, receivedAt: iso(-10) }),
++  ];
++
++  it('FIFO consume del más viejo al más nuevo', () => {
++    expect(consumptionOrder(tres, 'p1', 'FIFO').map((b) => b.id)).toEqual(['1', '2', '3']);
++    const plan = planConsumption(tres, 'p1', 12, 'FIFO');
++    expect(plan.lines.map((l) => l.batchCode)).toEqual(['#001', '#002', '#003']);
++    expect(plan.totalCost).toBe(5 * 900 + 5 * 1000 + 2 * 1100);
++  });
++
++  it('LIFO consume del más nuevo al más viejo', () => {
++    expect(consumptionOrder(tres, 'p1', 'LIFO').map((b) => b.id)).toEqual(['3', '2', '1']);
++    const plan = planConsumption(tres, 'p1', 12, 'LIFO');
++    expect(plan.totalCost).toBe(5 * 1100 + 5 * 1000 + 2 * 900);
++  });
++
++  it('desempata por correlativo cuando dos lotes entraron el mismo día', () => {
++    const mismoDia = [
++      batch({ id: 'y', code: '#002', receivedAt: iso(-5) }),
++      batch({ id: 'x', code: '#001', receivedAt: iso(-5) }),
++    ];
++    expect(sortForConsumption(mismoDia, 'FIFO').map((b) => b.code)).toEqual(['#001', '#002']);
++    expect(sortForConsumption(mismoDia, 'LIFO').map((b) => b.code)).toEqual(['#002', '#001']);
++  });
++});
++
++/* ================================================================== */
++/* Integridad, ingresos y devoluciones                                 */
++/* ================================================================== */
++
++describe('integridad del stock', () => {
++  it('detecta cuando el producto y sus lotes no coinciden', () => {
++    const p = product({ stock: 20 });
++    const lotes = [batch({ availableQuantity: 10 }), batch({ id: 'b2', code: '#002', availableQuantity: 15 })];
++    const mismatches = findStockMismatches([p], lotes);
++    expect(mismatches).toHaveLength(1);
++    expect(mismatches[0]).toMatchObject({ productStock: 20, batchStock: 25, difference: 5 });
++  });
++
++  it('syncProductStock deja el producto igual a la suma de sus lotes', () => {
++    const p = product({ stock: 20 });
++    const lotes = [batch({ availableQuantity: 10 }), batch({ id: 'b2', code: '#002', availableQuantity: 15 })];
++    const [synced] = syncProductStock([p], lotes, iso(0));
++    expect(synced.stock).toBe(25);
++    expect(findStockMismatches([synced], lotes)).toEqual([]);
++  });
++});
++
++describe('ingresos', () => {
++  it('dos compras a distinto costo NO se promedian', () => {
++    const now = iso(0);
++    const primero = buildBatch([], { productId: 'p1', quantity: 20, unitCost: 1000 }, now);
++    const segundo = buildBatch([primero], { productId: 'p1', quantity: 30, unitCost: 1150 }, now);
++
++    expect(primero.code).toBe('#001');
++    expect(segundo.code).toBe('#002');
++    expect(primero.unitCost).toBe(1000);
++    expect(segundo.unitCost).toBe(1150);
++    expect(batchStockOf([primero, segundo], 'p1')).toBe(50);
++    // El valor de inventario usa el costo de CADA lote, no un promedio.
++    expect(batchInventoryValueOf([primero, segundo], 'p1')).toBe(20 * 1000 + 30 * 1150);
++  });
++
++  it('el correlativo no se repite', () => {
++    expect(nextBatchCode([], 'p1')).toBe('#001');
++    expect(nextBatchCode([batch({ code: '#001' }), batch({ id: 'z', code: '#009' })], 'p1')).toBe('#010');
++  });
++});
++
++describe('devoluciones', () => {
++  it('vuelve al lote original y recupera su costo', () => {
++    const lotes = [LOTE_A, LOTE_B];
++    const plan = planReturn(lotes, product(), 3, iso(0), 'A');
++    expect(plan.ok).toBe(true);
++    expect(plan.newBatch).toBeUndefined();
++    expect(plan.totalCost).toBe(3000);
++    const after = applyReturn(lotes, plan, iso(0));
++    expect(after.find((b) => b.id === 'A')!.availableQuantity).toBe(13);
++  });
++
++  it('sin lote original crea un lote de devolución al costo actual', () => {
++    const lotes = [LOTE_A];
++    const plan = planReturn(lotes, product({ purchasePrice: 950 }), 2, iso(0));
++    expect(plan.newBatch).toBeDefined();
++    expect(plan.newBatch?.unitCost).toBe(950);
++    const after = applyReturn(lotes, plan, iso(0));
++    expect(after).toHaveLength(2);
++    expect(batchStockOf(after, 'p1')).toBe(12);
++    // El lote nuevo no se suma dos veces.
++    expect(after.find((b) => b.id === plan.newBatch!.id)!.availableQuantity).toBe(2);
++  });
++});
++
++describe('utilidad bruta', () => {
++  it('calcula el costo real de la mercadería vendida', () => {
++    const plan = planConsumption([LOTE_A, LOTE_B], 'p1', 12, 'FIFO');
++    const utilidad = grossProfitFrom(plan.lines, 2000);
++    expect(utilidad.revenue).toBe(24_000);
++    expect(utilidad.cost).toBe(12_400);
++    expect(utilidad.profit).toBe(11_600);
++    expect(Math.round(utilidad.marginPercent)).toBe(48);
++  });
++
++  it('FIFO y LIFO dan utilidades distintas sobre la misma venta', () => {
++    const fifo = grossProfitFrom(planConsumption([LOTE_A, LOTE_B], 'p1', 12, 'FIFO').lines, 2000);
++    const lifo = grossProfitFrom(planConsumption([LOTE_A, LOTE_B], 'p1', 12, 'LIFO').lines, 2000);
++    expect(fifo.cost).toBe(12_400);
++    expect(lifo.cost).toBe(14_000);
++    expect(fifo.profit).toBeGreaterThan(lifo.profit);
++  });
++});
++
++describe('decimales', () => {
++  it('no arrastra error de coma flotante', () => {
++    const lotes = [batch({ availableQuantity: 0.3, unitCost: 1000 })];
++    const plan = planConsumption(lotes, 'p1', 0.1, 'FIFO');
++    const after = applyConsumption(lotes, plan, iso(0));
++    expect(after[0].availableQuantity).toBe(0.2);
++    expect(batchStockOf(after, 'p1')).toBe(0.2);
++  });
++});
+diff --git a/src/services/backupService.ts b/src/services/backupService.ts
+index e3a6e0d..7a10ec7 100644
+--- a/src/services/backupService.ts
++++ b/src/services/backupService.ts
+@@ -1,5 +1,6 @@
+ import type {
+   ActivityLog,
++  Batch,
+   Category,
+   DatabaseSnapshot,
+   PriceChange,
+@@ -12,6 +13,7 @@ import { SCHEMA_VERSION } from '@/storage/adapter';
+ import { DEFAULT_SETTINGS } from '@/data/defaults';
+ import { normalizeText } from '@/utils/format';
+ import { createId } from '@/utils/id';
++import { findStockMismatches, syncProductStock } from './batchService';
+ 
+ export interface BackupValidationResult {
+   ok: boolean;
+@@ -22,6 +24,7 @@ export interface BackupValidationResult {
+     products: number;
+     categories: number;
+     suppliers: number;
++    batches: number;
+     movements: number;
+     exportedAt: string;
+   };
+@@ -110,12 +113,60 @@ export function validateBackup(rawJson: string): BackupValidationResult {
+     updatedAt: new Date().toISOString(),
+   };
+ 
++  /* ---- Lotes ---- */
++  // Un respaldo v1 no trae lotes: es una lista vacía y el respaldo sigue
++  // siendo perfectamente válido.
++  const productIds = new Set(products.map((p) => p.id));
++  const rawBatches = asArray<Record<string, unknown>>(parsed.batches);
++  const batches: Batch[] = [];
++  rawBatches.forEach((b, index) => {
++    if (!isObject(b) || typeof b.productId !== 'string') return;
++    if (!productIds.has(b.productId)) {
++      warnings.push(`Lote #${index + 1} descartado: su producto no está en el respaldo.`);
++      return;
++    }
++    const initial = Number(b.initialQuantity);
++    const available = Number(b.availableQuantity);
++    const unitCost = Number(b.unitCost);
++    if (!Number.isFinite(available) || available < 0) {
++      warnings.push(`Lote #${index + 1} descartado: cantidad disponible inválida.`);
++      return;
++    }
++    const now = new Date().toISOString();
++    batches.push({
++      id: typeof b.id === 'string' && b.id ? b.id : createId('lot'),
++      productId: b.productId,
++      code: typeof b.code === 'string' && b.code ? b.code : `#${String(index + 1).padStart(3, '0')}`,
++      initialQuantity: Number.isFinite(initial) && initial >= 0 ? initial : available,
++      availableQuantity: available,
++      unitCost: Number.isFinite(unitCost) && unitCost >= 0 ? unitCost : 0,
++      receivedAt: typeof b.receivedAt === 'string' ? b.receivedAt : now,
++      expiresAt: typeof b.expiresAt === 'string' ? b.expiresAt : undefined,
++      supplierBatchNumber: typeof b.supplierBatchNumber === 'string' ? b.supplierBatchNumber : undefined,
++      purchaseReference: typeof b.purchaseReference === 'string' ? b.purchaseReference : undefined,
++      supplierId: typeof b.supplierId === 'string' ? b.supplierId : null,
++      isInitial: b.isInitial === true,
++      createdAt: typeof b.createdAt === 'string' ? b.createdAt : now,
++      updatedAt: typeof b.updatedAt === 'string' ? b.updatedAt : now,
++    });
++  });
++
++  // Si el respaldo trae lotes que no cuadran con el stock del producto se
++  // avisa, pero no se descarta nada: el usuario decide.
++  for (const mismatch of findStockMismatches(products, batches)) {
++    warnings.push(
++      `"${mismatch.productName}": el stock del respaldo (${mismatch.productStock}) no coincide con la suma de sus lotes (${mismatch.batchStock}). Se va a usar el de los lotes.`,
++    );
++  }
++
+   const snapshot: DatabaseSnapshot = {
+     version: SCHEMA_VERSION,
+     exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : new Date().toISOString(),
+-    products,
++    // Con lotes presentes, el stock se deriva de ellos.
++    products: syncProductStock(products, batches, new Date().toISOString()),
+     categories: asArray(parsed.categories),
+     suppliers: asArray(parsed.suppliers),
++    batches,
+     movements: asArray(parsed.movements),
+     priceChanges: asArray(parsed.priceChanges),
+     activity: asArray(parsed.activity),
+@@ -131,6 +182,7 @@ export function validateBackup(rawJson: string): BackupValidationResult {
+       products: snapshot.products.length,
+       categories: snapshot.categories.length,
+       suppliers: snapshot.suppliers.length,
++      batches: snapshot.batches.length,
+       movements: snapshot.movements.length,
+       exportedAt: snapshot.exportedAt,
+     },
+@@ -163,6 +215,8 @@ export interface MergeAnalysis {
+   newSuppliers: number;
+   /** Movimientos del respaldo que no están en el historial actual. */
+   newMovements: number;
++  /** Lotes que aporta el respaldo. */
++  newBatches: number;
+   /** Nombres de los primeros conflictos, para poder mostrarlos. */
+   sampleMatches: string[];
+ }
+@@ -213,6 +267,7 @@ export function analyzeMerge(current: DatabaseSnapshot, incoming: DatabaseSnapsh
+     newCategories: incoming.categories.filter((c) => !currentCategoryNames.has(normalizeText(c.name))).length,
+     newSuppliers: incoming.suppliers.filter((s) => !currentSupplierNames.has(normalizeText(s.name))).length,
+     newMovements: incoming.movements.filter((m) => !currentMovementIds.has(m.id)).length,
++    newBatches: (incoming.batches ?? []).length,
+     sampleMatches,
+   };
+ }
+@@ -366,6 +421,56 @@ export function mergeSnapshots(
+ 
+   const remapProduct = (id: string): string => productIdMap.get(id) ?? id;
+ 
++  /* --- Lotes ---
++   * Los lotes siguen al producto que "gana":
++   *   · producto nuevo            → vienen sus lotes
++   *   · repetido + usar respaldo  → si el respaldo trae lotes, reemplazan a los
++   *                                 actuales; si no trae, quedan los actuales
++   *   · repetido + mantener míos  → quedan los actuales
++   * Nunca se suman los lotes de los dos lados: eso duplicaría el stock.
++   */
++  const incomingBatches = incoming.batches ?? [];
++  const incomingByProduct = new Map<string, Batch[]>();
++  for (const b of incomingBatches) {
++    if (!b || typeof b.productId !== 'string') continue;
++    const list = incomingByProduct.get(b.productId) ?? [];
++    list.push(b);
++    incomingByProduct.set(b.productId, list);
++  }
++
++  const replacedProductIds = new Set<string>();
++  const adoptedBatches: Batch[] = [];
++  const usedBatchIds = new Set(current.batches?.map((b) => b.id) ?? []);
++
++  for (const [incomingProductId, list] of incomingByProduct) {
++    const finalProductId = remapProduct(incomingProductId);
++    const isNewProduct = !current.products.some((p) => p.id === finalProductId);
++    const takeFromBackup = isNewProduct || policy === 'usar-respaldo';
++    if (!takeFromBackup) continue;
++
++    replacedProductIds.add(finalProductId);
++    for (const b of list) {
++      const id = usedBatchIds.has(b.id) ? createId('lot') : b.id;
++      usedBatchIds.add(id);
++      adoptedBatches.push({
++        ...b,
++        id,
++        productId: finalProductId,
++        supplierId: remapSupplier(b.supplierId),
++        createdAt: b.createdAt ?? now,
++        updatedAt: now,
++      });
++    }
++  }
++
++  const batches: Batch[] = [
++    ...(current.batches ?? []).filter((b) => !replacedProductIds.has(b.productId)),
++    ...adoptedBatches,
++  ];
++
++  // Con lotes presentes mandan los lotes: el stock del producto se recalcula.
++  const syncedProducts = syncProductStock(products, batches, now);
++
+   /* --- Historial --- */
+   const movements: StockMovement[] = dedupeById([
+     ...current.movements,
+@@ -393,9 +498,10 @@ export function mergeSnapshots(
+     snapshot: {
+       version: SCHEMA_VERSION,
+       exportedAt: now,
+-      products,
++      products: syncedProducts,
+       categories,
+       suppliers,
++      batches,
+       movements,
+       priceChanges,
+       activity,
+diff --git a/src/services/batchService.ts b/src/services/batchService.ts
+new file mode 100644
+index 0000000..a2fd81e
+--- /dev/null
++++ b/src/services/batchService.ts
+@@ -0,0 +1,646 @@
++import type {
++  Batch,
++  BatchMethod,
++  BatchStatus,
++  MovementBatchLine,
++  Product,
++  Settings,
++} from '@/types';
++import { createId } from '@/utils/id';
++
++/**
++ * Servicio de lotes.
++ *
++ * ----------------------------------------------------------------------------
++ * FUENTE DE VERDAD DEL STOCK — leer antes de tocar nada
++ * ----------------------------------------------------------------------------
++ * El modelo es HÍBRIDO GRADUAL:
++ *
++ *   · Producto SIN lotes  →  `product.stock` es la fuente de verdad, igual que
++ *                            siempre. No cambia nada para él.
++ *   · Producto CON lotes  →  la fuente de verdad es `suma(lote.availableQuantity)`,
++ *                            y `product.stock` se recalcula desde ahí en cada
++ *                            operación. Nunca se escribe a mano.
++ *
++ * Así no hay migración obligatoria, los datos viejos siguen valiendo, y en los
++ * productos que sí usan lotes hay un solo número: el que sale de los lotes.
++ * `findStockMismatches()` existe justamente para detectar si algún camino
++ * rompiera esa regla.
++ *
++ * Todas las funciones de este archivo son PURAS: no tocan el store ni el
++ * almacenamiento. Calculan y devuelven. Quien aplica es `StoreContext`.
++ */
++
++/* ================================================================== */
++/* Consultas básicas                                                   */
++/* ================================================================== */
++
++export function batchesOf(batches: Batch[], productId: string): Batch[] {
++  return batches.filter((b) => b.productId === productId);
++}
++
++/** Lotes que todavía tienen mercadería. */
++export function activeBatchesOf(batches: Batch[], productId: string): Batch[] {
++  return batchesOf(batches, productId).filter((b) => b.availableQuantity > 0);
++}
++
++/** true si el producto está trabajando con lotes. */
++export function usesBatches(batches: Batch[], productId: string): boolean {
++  return batches.some((b) => b.productId === productId);
++}
++
++/** Stock que surge de los lotes. Es la fuente de verdad cuando hay lotes. */
++export function batchStockOf(batches: Batch[], productId: string): number {
++  return roundQty(
++    batchesOf(batches, productId).reduce((sum, b) => sum + Math.max(0, b.availableQuantity), 0),
++  );
++}
++
++/** Valor de inventario real: cada lote a SU costo, no al costo actual del producto. */
++export function batchInventoryValueOf(batches: Batch[], productId: string): number {
++  return batchesOf(batches, productId).reduce(
++    (sum, b) => sum + Math.max(0, b.availableQuantity) * b.unitCost,
++    0,
++  );
++}
++
++/** Redondeo a 3 decimales: evita que 0.1 + 0.2 deje 0.30000000000000004. */
++export function roundQty(value: number): number {
++  return Math.round(value * 1000) / 1000;
++}
++
++function roundMoney(value: number): number {
++  return Math.round(value * 100) / 100;
++}
++
++/* ================================================================== */
++/* Correlativo                                                         */
++/* ================================================================== */
++
++/** Siguiente código dentro del producto: #001, #002, … */
++export function nextBatchCode(batches: Batch[], productId: string): string {
++  const existing = batchesOf(batches, productId);
++  let max = 0;
++  for (const b of existing) {
++    const n = Number(String(b.code).replace(/[^\d]/g, ''));
++    if (Number.isFinite(n) && n > max) max = n;
++  }
++  return `#${String(max + 1).padStart(3, '0')}`;
++}
++
++/**
++ * Etiqueta interna imprimible del lote.
++ * No se asume que el proveedor traiga código de lote escaneable: éste es
++ * nuestro, y el lector lo reconoce por el prefijo.
++ */
++export const BATCH_LABEL_PREFIX = 'LOT-';
++
++export function batchLabel(batch: Batch): string {
++  const date = new Date(batch.receivedAt);
++  const stamp = Number.isNaN(date.getTime())
++    ? '00000000'
++    : `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}`;
++  return `${BATCH_LABEL_PREFIX}${stamp}-${String(batch.code).replace(/[^\d]/g, '').padStart(3, '0')}`;
++}
++
++/** true si el texto escaneado parece una etiqueta interna de lote. */
++export function looksLikeBatchLabel(raw: string): boolean {
++  return /^LOT-\d{8}-\d{1,4}$/i.test(raw.trim());
++}
++
++/** Encuentra el lote al que apunta una etiqueta interna. */
++export function findBatchByLabel(batches: Batch[], raw: string): Batch | null {
++  const target = raw.trim().toUpperCase();
++  return batches.find((b) => batchLabel(b).toUpperCase() === target) ?? null;
++}
++
++/** Encuentra un lote por el número impreso que trae el proveedor. */
++export function findBatchBySupplierNumber(batches: Batch[], raw: string): Batch | null {
++  const target = raw.trim().toLowerCase();
++  if (!target) return null;
++  return batches.find((b) => (b.supplierBatchNumber ?? '').trim().toLowerCase() === target) ?? null;
++}
++
++/* ================================================================== */
++/* Vencimientos                                                        */
++/* ================================================================== */
++
++const MS_PER_DAY = 86_400_000;
++
++/** Días que faltan para el vencimiento. Negativo si ya venció. */
++export function daysUntilExpiry(batch: Batch, today = new Date()): number | null {
++  if (!batch.expiresAt) return null;
++  const expiry = new Date(batch.expiresAt);
++  if (Number.isNaN(expiry.getTime())) return null;
++  const a = Date.UTC(expiry.getFullYear(), expiry.getMonth(), expiry.getDate());
++  const b = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
++  return Math.round((a - b) / MS_PER_DAY);
++}
++
++export function batchStatus(batch: Batch, alertDays: number, today = new Date()): BatchStatus {
++  if (batch.availableQuantity <= 0) return 'agotado';
++  const days = daysUntilExpiry(batch, today);
++  if (days === null) return 'sin-vencimiento';
++  if (days < 0) return 'vencido';
++  if (days <= alertDays) return 'por-vencer';
++  return 'vigente';
++}
++
++export const BATCH_STATUS_LABEL: Record<BatchStatus, string> = {
++  vencido: 'Vencido',
++  'por-vencer': 'Por vencer',
++  vigente: 'Vigente',
++  'sin-vencimiento': 'Sin vencimiento',
++  agotado: 'Agotado',
++};
++
++/** Icono textual: el estado nunca se distingue sólo por color. */
++export const BATCH_STATUS_ICON: Record<BatchStatus, string> = {
++  vencido: '⛔',
++  'por-vencer': '⚠',
++  vigente: '✓',
++  'sin-vencimiento': '–',
++  agotado: '∅',
++};
++
++export function describeExpiry(batch: Batch, alertDays: number, today = new Date()): string {
++  const status = batchStatus(batch, alertDays, today);
++  const days = daysUntilExpiry(batch, today);
++  if (status === 'agotado') return 'Lote agotado';
++  if (days === null) return 'Sin vencimiento';
++  if (days < 0) return `Venció hace ${Math.abs(days)} día${Math.abs(days) === 1 ? '' : 's'}`;
++  if (days === 0) return 'Vence hoy';
++  return `Vence en ${days} día${days === 1 ? '' : 's'}`;
++}
++
++export interface ExpiryOverview {
++  expired: Batch[];
++  expiringSoon: Batch[];
++  /** Unidades en juego, para poder decir "12 unidades vencidas". */
++  expiredUnits: number;
++  expiringSoonUnits: number;
++}
++
++export function getExpiryOverview(batches: Batch[], alertDays: number, today = new Date()): ExpiryOverview {
++  const expired: Batch[] = [];
++  const expiringSoon: Batch[] = [];
++  for (const batch of batches) {
++    const status = batchStatus(batch, alertDays, today);
++    if (status === 'vencido') expired.push(batch);
++    else if (status === 'por-vencer') expiringSoon.push(batch);
++  }
++  const sortByExpiry = (a: Batch, b: Batch) => (a.expiresAt ?? '').localeCompare(b.expiresAt ?? '');
++  return {
++    expired: expired.sort(sortByExpiry),
++    expiringSoon: expiringSoon.sort(sortByExpiry),
++    expiredUnits: roundQty(expired.reduce((s, b) => s + b.availableQuantity, 0)),
++    expiringSoonUnits: roundQty(expiringSoon.reduce((s, b) => s + b.availableQuantity, 0)),
++  };
++}
++
++/* ================================================================== */
++/* Orden de consumo — FIFO / LIFO                                      */
++/* ================================================================== */
++
++/**
++ * Ordena los lotes según el método configurado.
++ *
++ * FIFO: sale primero el recibido más antiguo.
++ * LIFO: sale primero el recibido más reciente.
++ *
++ * Cuando dos lotes entraron el mismo día se desempata por el correlativo, para
++ * que el resultado sea siempre el mismo y no dependa del orden de la lista.
++ */
++export function sortForConsumption(batches: Batch[], method: BatchMethod): Batch[] {
++  const dir = method === 'FIFO' ? 1 : -1;
++  return [...batches].sort((a, b) => {
++    const byDate = a.receivedAt.localeCompare(b.receivedAt);
++    if (byDate !== 0) return byDate * dir;
++    const byCode = a.code.localeCompare(b.code, 'es', { numeric: true });
++    if (byCode !== 0) return byCode * dir;
++    return a.id.localeCompare(b.id) * dir;
++  });
++}
++
++/** El lote que el sistema propone usar para la próxima salida. */
++export function suggestedBatch(
++  batches: Batch[],
++  productId: string,
++  method: BatchMethod,
++): Batch | null {
++  const ordered = sortForConsumption(activeBatchesOf(batches, productId), method);
++  return ordered[0] ?? null;
++}
++
++/** Lotes ordenados como se van a ir consumiendo. Para mostrar en el lector. */
++export function consumptionOrder(
++  batches: Batch[],
++  productId: string,
++  method: BatchMethod,
++): Batch[] {
++  return sortForConsumption(activeBatchesOf(batches, productId), method);
++}
++
++/* ================================================================== */
++/* Plan de consumo (salidas)                                           */
++/* ================================================================== */
++
++export interface ConsumptionPlan {
++  /** De qué lote sale cada parte. Vacío si no se puede cumplir. */
++  lines: MovementBatchLine[];
++  /** Costo real de la mercadería que sale. */
++  totalCost: number;
++  /** Cantidad que NO se pudo cubrir. Si es > 0 la operación no es válida. */
++  shortfall: number;
++  /** Disponible total en los lotes del producto. */
++  available: number;
++  requested: number;
++  ok: boolean;
++}
++
++/**
++ * Calcula de qué lotes saldría una cantidad, SIN modificar nada.
++ *
++ * Es deliberadamente un cálculo previo: la operación se valida completa antes
++ * de escribir. Si falta stock, `ok` es false y el llamador no aplica nada —
++ * así nunca queda "lote A descontado, lote B sin descontar".
++ */
++export function planConsumption(
++  batches: Batch[],
++  productId: string,
++  quantity: number,
++  method: BatchMethod,
++): ConsumptionPlan {
++  const available = batchStockOf(batches, productId);
++  const requested = roundQty(quantity);
++
++  if (!Number.isFinite(requested) || requested <= 0) {
++    return { lines: [], totalCost: 0, shortfall: 0, available, requested: 0, ok: false };
++  }
++
++  const ordered = sortForConsumption(activeBatchesOf(batches, productId), method);
++  const lines: MovementBatchLine[] = [];
++  let pending = requested;
++  let totalCost = 0;
++
++  for (const batch of ordered) {
++    if (pending <= 0) break;
++    const take = roundQty(Math.min(batch.availableQuantity, pending));
++    if (take <= 0) continue;
++    lines.push({
++      batchId: batch.id,
++      batchCode: batch.code,
++      quantity: take,
++      unitCost: batch.unitCost,
++    });
++    totalCost += take * batch.unitCost;
++    pending = roundQty(pending - take);
++  }
++
++  const shortfall = roundQty(Math.max(0, pending));
++  return {
++    lines: shortfall > 0 ? [] : lines,
++    totalCost: shortfall > 0 ? 0 : roundMoney(totalCost),
++    shortfall,
++    available,
++    requested,
++    ok: shortfall === 0,
++  };
++}
++
++/** Mensaje claro cuando no alcanza el stock. */
++export function describeShortfall(plan: ConsumptionPlan): string {
++  return `Stock insuficiente. Disponible: ${plan.available}. Solicitado: ${plan.requested}.`;
++}
++
++/**
++ * Aplica un plan de consumo a la lista de lotes.
++ * Devuelve una lista NUEVA; no muta la original. Sólo se llama cuando
++ * `plan.ok` es true, así la operación es atómica desde el punto de vista
++ * lógico: o se aplican todas las líneas o no se aplica ninguna.
++ */
++export function applyConsumption(batches: Batch[], plan: ConsumptionPlan, now: string): Batch[] {
++  if (!plan.ok || plan.lines.length === 0) return batches;
++  const byId = new Map(plan.lines.map((l) => [l.batchId, l.quantity]));
++  return batches.map((batch) => {
++    const take = byId.get(batch.id);
++    if (take === undefined) return batch;
++    return {
++      ...batch,
++      availableQuantity: roundQty(Math.max(0, batch.availableQuantity - take)),
++      updatedAt: now,
++    };
++  });
++}
++
++/* ================================================================== */
++/* Devoluciones                                                        */
++/* ================================================================== */
++
++export interface ReturnPlan {
++  lines: MovementBatchLine[];
++  totalCost: number;
++  /** Lote nuevo a crear cuando no se puede identificar el lote original. */
++  newBatch?: Batch;
++  ok: boolean;
++}
++
++/**
++ * Devolución de venta.
++ *
++ * Si se sabe de qué lote salió, la mercadería vuelve a ese lote y recupera su
++ * costo original — que es lo que hace que la utilidad quede bien calculada.
++ * Si no se sabe, se crea un lote de devolución con el costo actual del
++ * producto, para no inventar un costo que no existió.
++ */
++export function planReturn(
++  batches: Batch[],
++  product: Product,
++  quantity: number,
++  now: string,
++  originalBatchId?: string,
++): ReturnPlan {
++  const qty = roundQty(quantity);
++  if (!Number.isFinite(qty) || qty <= 0) return { lines: [], totalCost: 0, ok: false };
++
++  if (originalBatchId) {
++    const batch = batches.find((b) => b.id === originalBatchId && b.productId === product.id);
++    if (batch) {
++      return {
++        lines: [{ batchId: batch.id, batchCode: batch.code, quantity: qty, unitCost: batch.unitCost }],
++        totalCost: roundMoney(qty * batch.unitCost),
++        ok: true,
++      };
++    }
++  }
++
++  const newBatch: Batch = {
++    id: createId('lot'),
++    productId: product.id,
++    code: nextBatchCode(batches, product.id),
++    initialQuantity: qty,
++    availableQuantity: qty,
++    unitCost: product.purchasePrice,
++    receivedAt: now,
++    supplierId: product.supplierId,
++    purchaseReference: 'Devolución de venta',
++    createdAt: now,
++    updatedAt: now,
++  };
++  return {
++    lines: [{ batchId: newBatch.id, batchCode: newBatch.code, quantity: qty, unitCost: newBatch.unitCost }],
++    totalCost: roundMoney(qty * newBatch.unitCost),
++    newBatch,
++    ok: true,
++  };
++}
++
++/** Devuelve mercadería a los lotes indicados. Lista nueva, sin mutar. */
++export function applyReturn(batches: Batch[], plan: ReturnPlan, now: string): Batch[] {
++  if (!plan.ok) return batches;
++  const withNew = plan.newBatch ? [...batches, plan.newBatch] : batches;
++  const byId = new Map(plan.lines.map((l) => [l.batchId, l.quantity]));
++  return withNew.map((batch) => {
++    const give = byId.get(batch.id);
++    if (give === undefined) return batch;
++    // Un lote nuevo ya viene con la cantidad puesta: no se suma dos veces.
++    if (plan.newBatch && batch.id === plan.newBatch.id) return batch;
++    return {
++      ...batch,
++      availableQuantity: roundQty(batch.availableQuantity + give),
++      updatedAt: now,
++    };
++  });
++}
++
++/* ================================================================== */
++/* Ingresos                                                            */
++/* ================================================================== */
++
++export interface NewBatchInput {
++  productId: string;
++  quantity: number;
++  unitCost: number;
++  receivedAt?: string;
++  expiresAt?: string;
++  supplierBatchNumber?: string;
++  purchaseReference?: string;
++  supplierId?: string | null;
++}
++
++/**
++ * Crea un lote para un ingreso de stock.
++ *
++ * Cada entrada genera SU lote: dos compras al mismo producto a costos
++ * distintos no se promedian, quedan separadas. Eso es lo que permite calcular
++ * después el costo real de cada salida.
++ */
++export function buildBatch(batches: Batch[], input: NewBatchInput, now: string): Batch {
++  const quantity = roundQty(input.quantity);
++  return {
++    id: createId('lot'),
++    productId: input.productId,
++    code: nextBatchCode(batches, input.productId),
++    initialQuantity: quantity,
++    availableQuantity: quantity,
++    unitCost: Number.isFinite(input.unitCost) && input.unitCost >= 0 ? input.unitCost : 0,
++    receivedAt: input.receivedAt ?? now,
++    expiresAt: input.expiresAt || undefined,
++    supplierBatchNumber: input.supplierBatchNumber || undefined,
++    purchaseReference: input.purchaseReference || undefined,
++    supplierId: input.supplierId ?? null,
++    createdAt: now,
++    updatedAt: now,
++  };
++}
++
++/* ================================================================== */
++/* Migración de stock existente                                        */
++/* ================================================================== */
++
++export interface MigrationPreviewRow {
++  productId: string;
++  productName: string;
++  stock: number;
++  unitCost: number;
++  /** true si el producto ya tiene lotes y por lo tanto se saltea. */
++  alreadyHasBatches: boolean;
++  /** true si no tiene stock que migrar. */
++  nothingToMigrate: boolean;
++}
++
++export interface MigrationPreview {
++  rows: MigrationPreviewRow[];
++  /** Productos que van a recibir un lote inicial. */
++  toMigrate: number;
++  skipped: number;
++  totalUnits: number;
++  /** Productos sin costo de compra: el lote quedaría con costo 0. */
++  withoutCost: number;
++}
++
++/**
++ * Calcula qué pasaría al activar lotes sobre el stock que ya existe.
++ * No modifica nada: es lo que se le muestra al usuario antes de decidir.
++ */
++export function previewMigration(products: Product[], batches: Batch[]): MigrationPreview {
++  const rows = products.map<MigrationPreviewRow>((p) => ({
++    productId: p.id,
++    productName: p.name,
++    stock: p.stock,
++    unitCost: p.purchasePrice,
++    alreadyHasBatches: usesBatches(batches, p.id),
++    nothingToMigrate: p.stock <= 0,
++  }));
++
++  const migrables = rows.filter((r) => !r.alreadyHasBatches && !r.nothingToMigrate);
++  return {
++    rows,
++    toMigrate: migrables.length,
++    skipped: rows.length - migrables.length,
++    totalUnits: roundQty(migrables.reduce((s, r) => s + r.stock, 0)),
++    withoutCost: migrables.filter((r) => r.unitCost <= 0).length,
++  };
++}
++
++/**
++ * Crea los lotes iniciales para el stock existente.
++ *
++ * El lote histórico lleva el costo de compra conocido del producto y la fecha
++ * de la migración, porque es lo único que sabemos con certeza: inventar fechas
++ * de recepción que nunca se registraron sería peor que decir la verdad.
++ */
++export function buildInitialBatches(
++  products: Product[],
++  batches: Batch[],
++  now: string,
++  onlyProductIds?: string[],
++): Batch[] {
++  const filter = onlyProductIds ? new Set(onlyProductIds) : null;
++  const created: Batch[] = [];
++  for (const product of products) {
++    if (filter && !filter.has(product.id)) continue;
++    if (product.stock <= 0) continue;
++    if (usesBatches(batches, product.id)) continue;
++    created.push({
++      id: createId('lot'),
++      productId: product.id,
++      code: '#001',
++      initialQuantity: product.stock,
++      availableQuantity: product.stock,
++      unitCost: product.purchasePrice,
++      receivedAt: now,
++      supplierId: product.supplierId,
++      purchaseReference: 'Lote inicial (stock histórico)',
++      isInitial: true,
++      createdAt: now,
++      updatedAt: now,
++    });
++  }
++  return created;
++}
++
++/* ================================================================== */
++/* Integridad                                                          */
++/* ================================================================== */
++
++export interface StockMismatch {
++  productId: string;
++  productName: string;
++  productStock: number;
++  batchStock: number;
++  difference: number;
++}
++
++/**
++ * Compara el stock del producto contra la suma de sus lotes.
++ *
++ * Sólo mira los productos que tienen lotes: los que no, no pueden descuadrar.
++ * Si esta función devuelve algo, hay un camino escribiendo `product.stock` sin
++ * pasar por los lotes y es un bug que hay que arreglar, no un aviso a ignorar.
++ */
++export function findStockMismatches(products: Product[], batches: Batch[]): StockMismatch[] {
++  const out: StockMismatch[] = [];
++  for (const product of products) {
++    if (!usesBatches(batches, product.id)) continue;
++    const batchStock = batchStockOf(batches, product.id);
++    if (roundQty(Math.abs(batchStock - product.stock)) > 0.001) {
++      out.push({
++        productId: product.id,
++        productName: product.name,
++        productStock: product.stock,
++        batchStock,
++        difference: roundQty(batchStock - product.stock),
++      });
++    }
++  }
++  return out;
++}
++
++/**
++ * Deja el `stock` de cada producto con lotes igual a la suma de sus lotes.
++ * Los productos sin lotes se devuelven intactos.
++ */
++export function syncProductStock(products: Product[], batches: Batch[], now: string): Product[] {
++  const withBatches = new Set(batches.map((b) => b.productId));
++  return products.map((product) => {
++    if (!withBatches.has(product.id)) return product;
++    const stock = batchStockOf(batches, product.id);
++    if (roundQty(Math.abs(stock - product.stock)) <= 0.001) return product;
++    return { ...product, stock, updatedAt: now };
++  });
++}
++
++/* ================================================================== */
++/* Costo de venta / utilidad — base para la parte financiera            */
++/* ================================================================== */
++
++export interface GrossProfit {
++  revenue: number;
++  cost: number;
++  profit: number;
++  marginPercent: number;
++}
++
++/**
++ * Utilidad bruta de una salida, con el costo REAL de los lotes consumidos.
++ *
++ * Es el puente hacia la Fase 4: cuando exista el módulo de ventas, la venta va
++ * a traer su `batchLines` y esta función da el costo de mercadería vendida sin
++ * tener que estimar nada.
++ */
++export function grossProfitFrom(lines: MovementBatchLine[], salePrice: number): GrossProfit {
++  const quantity = lines.reduce((s, l) => s + l.quantity, 0);
++  const cost = roundMoney(lines.reduce((s, l) => s + l.quantity * l.unitCost, 0));
++  const revenue = roundMoney(quantity * salePrice);
++  const profit = roundMoney(revenue - cost);
++  return {
++    revenue,
++    cost,
++    profit,
++    marginPercent: revenue > 0 ? roundMoney((profit / revenue) * 100) : 0,
++  };
++}
++
++/** Resumen legible de un plan de consumo, para mostrar antes de confirmar. */
++export function describeConsumption(plan: ConsumptionPlan): string {
++  if (!plan.ok) return describeShortfall(plan);
++  if (plan.lines.length === 0) return 'Sin lotes afectados.';
++  const detalle = plan.lines
++    .map((l) => `${l.quantity} × ${l.batchCode} a ${l.unitCost}`)
++    .join(' + ');
++  return `${detalle} = ${plan.totalCost}`;
++}
++
++/* ================================================================== */
++/* Helpers de configuración                                            */
++/* ================================================================== */
++
++export function batchMethodOf(settings: Settings): BatchMethod {
++  return settings.batchMethod === 'LIFO' ? 'LIFO' : 'FIFO';
++}
++
++export function expiryAlertDaysOf(settings: Settings): number {
++  const value = Number(settings.expiryAlertDays);
++  return Number.isFinite(value) && value >= 0 ? Math.round(value) : 7;
++}
+diff --git a/src/storage/adapter.ts b/src/storage/adapter.ts
+index b971294..77af24e 100644
+--- a/src/storage/adapter.ts
++++ b/src/storage/adapter.ts
+@@ -42,6 +42,7 @@ export const STORAGE_KEYS = {
+   products: 'gps:products',
+   categories: 'gps:categories',
+   suppliers: 'gps:suppliers',
++  batches: 'gps:batches',
+   movements: 'gps:movements',
+   priceChanges: 'gps:price-changes',
+   activity: 'gps:activity',
+@@ -53,5 +54,11 @@ export type StorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS];
+ 
+ export const ALL_STORAGE_KEYS: string[] = Object.values(STORAGE_KEYS);
+ 
+-/** Versión del esquema persistido; sirve para migraciones futuras. */
+-export const SCHEMA_VERSION = 1;
++/**
++ * Versión del esquema persistido.
++ *
++ * v1 → v2: se agregó la colección de lotes (`gps:batches`). La migración es
++ * puramente aditiva: un espacio v1 se lee sin lotes y sigue funcionando igual.
++ * Nadie pierde datos por abrir la versión nueva.
++ */
++export const SCHEMA_VERSION = 2;
+diff --git a/src/storage/dataSource.ts b/src/storage/dataSource.ts
+index 492f56c..383009f 100644
+--- a/src/storage/dataSource.ts
++++ b/src/storage/dataSource.ts
+@@ -1,5 +1,6 @@
+ import type {
+   ActivityLog,
++  Batch,
+   Category,
+   DatabaseSnapshot,
+   PriceChange,
+@@ -30,6 +31,7 @@ export interface DataSource {
+   saveProducts(products: Product[]): Promise<void>;
+   saveCategories(categories: Category[]): Promise<void>;
+   saveSuppliers(suppliers: Supplier[]): Promise<void>;
++  saveBatches(batches: Batch[]): Promise<void>;
+   saveMovements(movements: StockMovement[]): Promise<void>;
+   savePriceChanges(changes: PriceChange[]): Promise<void>;
+   saveActivity(activity: ActivityLog[]): Promise<void>;
+@@ -51,11 +53,12 @@ export class LocalDataSource implements DataSource {
+   }
+ 
+   async loadSnapshot(): Promise<DatabaseSnapshot> {
+-    const [products, categories, suppliers, movements, priceChanges, activity, settings] =
++    const [products, categories, suppliers, batches, movements, priceChanges, activity, settings] =
+       await Promise.all([
+         this.adapter.read<Product[]>(STORAGE_KEYS.products),
+         this.adapter.read<Category[]>(STORAGE_KEYS.categories),
+         this.adapter.read<Supplier[]>(STORAGE_KEYS.suppliers),
++        this.adapter.read<Batch[]>(STORAGE_KEYS.batches),
+         this.adapter.read<StockMovement[]>(STORAGE_KEYS.movements),
+         this.adapter.read<PriceChange[]>(STORAGE_KEYS.priceChanges),
+         this.adapter.read<ActivityLog[]>(STORAGE_KEYS.activity),
+@@ -68,6 +71,9 @@ export class LocalDataSource implements DataSource {
+       products: products ?? [],
+       categories: categories ?? [],
+       suppliers: suppliers ?? [],
++      // Un espacio guardado con el esquema v1 no tiene esta clave: se lee
++      // como lista vacía y el producto sigue usando su `stock` de siempre.
++      batches: batches ?? [],
+       movements: movements ?? [],
+       priceChanges: priceChanges ?? [],
+       activity: activity ?? [],
+@@ -87,6 +93,10 @@ export class LocalDataSource implements DataSource {
+     return this.adapter.write(STORAGE_KEYS.suppliers, suppliers);
+   }
+ 
++  saveBatches(batches: Batch[]): Promise<void> {
++    return this.adapter.write(STORAGE_KEYS.batches, batches);
++  }
++
+   saveMovements(movements: StockMovement[]): Promise<void> {
+     return this.adapter.write(STORAGE_KEYS.movements, movements);
+   }
+@@ -108,6 +118,7 @@ export class LocalDataSource implements DataSource {
+       this.saveProducts(snapshot.products),
+       this.saveCategories(snapshot.categories),
+       this.saveSuppliers(snapshot.suppliers),
++      this.saveBatches(snapshot.batches ?? []),
+       this.saveMovements(snapshot.movements),
+       this.savePriceChanges(snapshot.priceChanges),
+       this.saveActivity(snapshot.activity),
+diff --git a/src/types/index.ts b/src/types/index.ts
+index db29a35..c1c10a2 100644
+--- a/src/types/index.ts
++++ b/src/types/index.ts
+@@ -63,6 +63,56 @@ export const MOVEMENT_TYPES: { value: MovementType; label: string; sign: 1 | -1
+   { value: 'devolucion', label: 'Devolución', sign: 1 },
+ ];
+ 
++/**
++ * Lote de mercadería.
++ *
++ * Un lote es una tanda concreta que entró al inventario a un costo concreto.
++ * Es opcional: un producto puede no tener lotes y funcionar exactamente como
++ * antes. Cuando SÍ los tiene, `Product.stock` pasa a ser el reflejo de la suma
++ * de sus lotes disponibles (ver `docs` de `batchService`).
++ */
++export interface Batch extends BaseEntity {
++  productId: string;
++  /** Correlativo legible dentro del producto: "#001", "#002"… */
++  code: string;
++  /** Cantidad con la que entró el lote. No cambia nunca. */
++  initialQuantity: number;
++  /** Cantidad que todavía queda. Es lo que se descuenta al vender. */
++  availableQuantity: number;
++  /** Costo de adquisición de ESTA tanda. */
++  unitCost: number;
++  /** Fecha de ingreso al inventario. Es la que ordena FIFO/LIFO. */
++  receivedAt: string; // ISO 8601
++  /** Opcional: hay productos que no vencen. */
++  expiresAt?: string; // ISO 8601
++  /** Número de lote que viene impreso del proveedor, si lo hay. */
++  supplierBatchNumber?: string;
++  /** Factura, guía o referencia de la compra que originó el lote. */
++  purchaseReference?: string;
++  supplierId: string | null;
++  /** true cuando el lote se creó al migrar stock que ya existía sin lotes. */
++  isInitial?: boolean;
++}
++
++/** Método de consumo de lotes. */
++export type BatchMethod = 'FIFO' | 'LIFO';
++
++export const BATCH_METHODS: { value: BatchMethod; label: string; help: string }[] = [
++  { value: 'FIFO', label: 'FIFO', help: 'Sale primero el stock más antiguo.' },
++  { value: 'LIFO', label: 'LIFO', help: 'Sale primero el stock más reciente.' },
++];
++
++/** Estado de un lote respecto de su vencimiento. */
++export type BatchStatus = 'vencido' | 'por-vencer' | 'vigente' | 'sin-vencimiento' | 'agotado';
++
++/** De qué lote salió (o entró) cada unidad de un movimiento. */
++export interface MovementBatchLine {
++  batchId: string;
++  batchCode: string;
++  quantity: number;
++  unitCost: number;
++}
++
+ export interface StockMovement extends BaseEntity {
+   productId: string;
+   productName: string; // desnormalizado: el historial sobrevive al borrado del producto
+@@ -72,6 +122,14 @@ export interface StockMovement extends BaseEntity {
+   resultingStock: number;
+   note?: string;
+   date: string; // ISO 8601
++  /**
++   * Lotes afectados por este movimiento. Ausente en los movimientos previos a
++   * la existencia de lotes y en los productos que no los usan: esos siguen
++   * siendo válidos y se muestran igual.
++   */
++  batchLines?: MovementBatchLine[];
++  /** Costo real de la mercadería movida, calculado desde los lotes. */
++  totalCost?: number;
+ }
+ 
+ export interface PriceChange extends BaseEntity {
+@@ -99,7 +157,12 @@ export type ActivityKind =
+   | 'datos.importados'
+   | 'datos.restaurados'
+   | 'datos.limpiados'
+-  | 'datos.demo';
++  | 'datos.demo'
++  | 'lote.creado'
++  | 'lote.editado'
++  | 'lote.eliminado'
++  | 'lote.consumido'
++  | 'lotes.migrados';
+ 
+ export interface ActivityLog extends BaseEntity {
+   kind: ActivityKind;
+@@ -139,6 +202,10 @@ export interface Settings {
+   defaultMinStock: number;
+   lowStockAlerts: boolean;
+   confirmBeforeDelete: boolean;
++  /** Orden en que salen los lotes. Ver BATCH_METHODS. */
++  batchMethod: BatchMethod;
++  /** Con cuántos días de anticipación avisar que un lote vence. */
++  expiryAlertDays: number;
+   updatedAt: string;
+ }
+ 
+@@ -149,6 +216,8 @@ export interface DatabaseSnapshot {
+   products: Product[];
+   categories: Category[];
+   suppliers: Supplier[];
++  /** Vacío en respaldos anteriores a la v2. La app lo tolera. */
++  batches: Batch[];
+   movements: StockMovement[];
+   priceChanges: PriceChange[];
+   activity: ActivityLog[];
+@@ -183,6 +252,9 @@ export interface ProductView extends Product {
+   isOutOfStock: boolean;
+ }
+ 
++/** Actividad: los lotes también dejan rastro. */
++
++
+ export interface DashboardStats {
+   totalProducts: number;
+   inventoryValue: number;
+-- 
+2.43.0
+

@@ -66,7 +66,19 @@ export function Modal({
 
   useEffect(() => {
     if (!open) return;
+    /**
+     * Con dos diálogos abiertos (por ejemplo, una confirmación encima de un
+     * formulario) los dos escuchaban Escape sobre `document` y se cerraban
+     * juntos: `stopPropagation` no frena a otro listener del MISMO nodo. Se
+     * atiende la tecla sólo en el diálogo que está arriba de todo.
+     */
+    const isTopMost = () => {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+      return dialogs.length === 0 || dialogs[dialogs.length - 1] === panelRef.current;
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!isTopMost()) return;
       if (event.key === 'Escape') {
         event.stopPropagation();
         onClose();

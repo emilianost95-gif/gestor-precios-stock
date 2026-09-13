@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, ArrowRight, CheckCircle2, PackageX, Search } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Boxes, CheckCircle2, PackageX, Search } from 'lucide-react';
 import { Card, CardHeader } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
@@ -10,7 +10,14 @@ import { useProductActions } from '@/context/ProductActionsContext';
 import { useDashboardData } from '@/hooks/useProducts';
 import { useDebounce } from '@/hooks/useDebounce';
 import { MOVEMENT_TYPES, type MovementType } from '@/types';
-import { formatDateTime, formatNumber, normalizeText } from '@/utils/format';
+import {
+  batchMethodOf,
+  describeExpiry,
+  expiryAlertDaysOf,
+  getExpiryOverview,
+} from '@/services/batchService';
+import { BatchStatusBadge } from '@/components/batches/ProductBatches';
+import { formatDate, formatDateTime, formatNumber, normalizeText } from '@/utils/format';
 
 type Tab = 'alertas' | 'movimientos';
 
@@ -22,9 +29,14 @@ const TYPE_TONE: Record<MovementType, string> = {
 };
 
 export function StockPage() {
-  const { loading, movements } = useStore();
-  const { editStock } = useProductActions();
+  const { loading, movements, batches, products, settings } = useStore();
+  const { editStock, viewProduct } = useProductActions();
   const { lowStock, outOfStock, stats } = useDashboardData();
+
+  const alertDays = expiryAlertDaysOf(settings);
+  const method = batchMethodOf(settings);
+  const expiry = useMemo(() => getExpiryOverview(batches, alertDays), [batches, alertDays]);
+  const productById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
 
   const [tab, setTab] = useState<Tab>('alertas');
   const [typeFilter, setTypeFilter] = useState<MovementType | 'todos'>('todos');
@@ -51,7 +63,9 @@ export function StockPage() {
           Stock y alertas
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          {stats.outOfStockCount} sin stock · {stats.lowStockCount} por debajo del mínimo ·{' '}
+          {stats.outOfStockCount} sin stock · {stats.lowStockCount} por debajo del mínimo
+          {expiry.expired.length > 0 ? ` · ${expiry.expired.length} lote${expiry.expired.length === 1 ? '' : 's'} vencido${expiry.expired.length === 1 ? '' : 's'}` : ''}
+          {expiry.expiringSoon.length > 0 ? ` · ${expiry.expiringSoon.length} por vencer` : ''} ·{' '}
           {movements.length} movimientos registrados
         </p>
       </div>
@@ -86,6 +100,54 @@ export function StockPage() {
 
       {tab === 'alertas' ? (
         <div className="space-y-4">
+          {(expiry.expired.length > 0 || expiry.expiringSoon.length > 0) && (
+            <Card>
+              <CardHeader
+                title="Lotes por vencimiento"
+                subtitle={`Aviso configurado a ${alertDays} día${alertDays === 1 ? '' : 's'} · método ${method}`}
+                icon={<Boxes className="h-4 w-4" aria-hidden />}
+              />
+              <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                {[...expiry.expired, ...expiry.expiringSoon].slice(0, 12).map((batch) => {
+                  const product = productById.get(batch.productId);
+                  const vencido = (batch.expiresAt ?? '') < new Date().toISOString();
+                  return (
+                    <li key={batch.id}>
+                      <button
+                        type="button"
+                        onClick={() => product && viewProduct(product)}
+                        disabled={!product}
+                        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50 focus-ring disabled:cursor-default dark:hover:bg-slate-800/60 sm:px-5"
+                      >
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {product?.name ?? 'Producto eliminado'}
+                          </span>
+                          <span className="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
+                            Lote {batch.code} · {formatNumber(batch.availableQuantity)} unidades ·{' '}
+                            {batch.expiresAt ? formatDate(batch.expiresAt) : '—'}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 flex-col items-end gap-1">
+                          <BatchStatusBadge status={vencido ? 'vencido' : 'por-vencer'} />
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                            {describeExpiry(batch, alertDays)}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              {expiry.expired.length + expiry.expiringSoon.length > 12 && (
+                <p className="border-t border-slate-200 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400 sm:px-5">
+                  Se muestran los 12 más urgentes de{' '}
+                  {expiry.expired.length + expiry.expiringSoon.length}.
+                </p>
+              )}
+            </Card>
+          )}
+
           <Card data-tour="alertas-stock">
             <CardHeader
               title="Sin stock"

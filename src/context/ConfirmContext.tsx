@@ -59,7 +59,9 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
               <AlertTriangle className="h-5 w-5" aria-hidden />
             </span>
           )}
-          <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">{options?.message}</p>
+          <p className="whitespace-pre-line text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+            {options?.message}
+          </p>
         </div>
       </Modal>
     </ConfirmContext.Provider>

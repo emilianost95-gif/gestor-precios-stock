@@ -145,7 +145,8 @@ export function ToggleField({ label, description, checked, onChange }: ToggleFie
         aria-checked={checked}
         aria-label={label}
         onClick={() => onChange(!checked)}
-        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors focus-ring ${
+        /* El `before` agranda el área táctil a ~64x44 sin cambiar el dibujo. */
+        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors focus-ring before:absolute before:-inset-x-2.5 before:-inset-y-2.5 before:content-[''] ${
           checked ? 'bg-brand-600' : 'bg-slate-300 dark:bg-slate-700'
         }`}
       >

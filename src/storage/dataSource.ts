@@ -1,5 +1,6 @@
 import type {
   ActivityLog,
+  Batch,
   Category,
   DatabaseSnapshot,
   PriceChange,
@@ -30,6 +31,7 @@ export interface DataSource {
   saveProducts(products: Product[]): Promise<void>;
   saveCategories(categories: Category[]): Promise<void>;
   saveSuppliers(suppliers: Supplier[]): Promise<void>;
+  saveBatches(batches: Batch[]): Promise<void>;
   saveMovements(movements: StockMovement[]): Promise<void>;
   savePriceChanges(changes: PriceChange[]): Promise<void>;
   saveActivity(activity: ActivityLog[]): Promise<void>;
@@ -51,11 +53,12 @@ export class LocalDataSource implements DataSource {
   }
 
   async loadSnapshot(): Promise<DatabaseSnapshot> {
-    const [products, categories, suppliers, movements, priceChanges, activity, settings] =
+    const [products, categories, suppliers, batches, movements, priceChanges, activity, settings] =
       await Promise.all([
         this.adapter.read<Product[]>(STORAGE_KEYS.products),
         this.adapter.read<Category[]>(STORAGE_KEYS.categories),
         this.adapter.read<Supplier[]>(STORAGE_KEYS.suppliers),
+        this.adapter.read<Batch[]>(STORAGE_KEYS.batches),
         this.adapter.read<StockMovement[]>(STORAGE_KEYS.movements),
         this.adapter.read<PriceChange[]>(STORAGE_KEYS.priceChanges),
         this.adapter.read<ActivityLog[]>(STORAGE_KEYS.activity),
@@ -68,6 +71,9 @@ export class LocalDataSource implements DataSource {
       products: products ?? [],
       categories: categories ?? [],
       suppliers: suppliers ?? [],
+      // Un espacio guardado con el esquema v1 no tiene esta clave: se lee
+      // como lista vacía y el producto sigue usando su `stock` de siempre.
+      batches: batches ?? [],
       movements: movements ?? [],
       priceChanges: priceChanges ?? [],
       activity: activity ?? [],
@@ -85,6 +91,10 @@ export class LocalDataSource implements DataSource {
 
   saveSuppliers(suppliers: Supplier[]): Promise<void> {
     return this.adapter.write(STORAGE_KEYS.suppliers, suppliers);
+  }
+
+  saveBatches(batches: Batch[]): Promise<void> {
+    return this.adapter.write(STORAGE_KEYS.batches, batches);
   }
 
   saveMovements(movements: StockMovement[]): Promise<void> {
@@ -108,6 +118,7 @@ export class LocalDataSource implements DataSource {
       this.saveProducts(snapshot.products),
       this.saveCategories(snapshot.categories),
       this.saveSuppliers(snapshot.suppliers),
+      this.saveBatches(snapshot.batches ?? []),
       this.saveMovements(snapshot.movements),
       this.savePriceChanges(snapshot.priceChanges),
       this.saveActivity(snapshot.activity),

@@ -1,9 +1,10 @@
-import { useState, type ComponentType } from 'react';
+import { useEffect, useState, type ComponentType } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { MoreHorizontal, Plus, X } from 'lucide-react';
 import { NAV_ITEMS } from './navigation';
 import { useProductActions } from '@/context/ProductActionsContext';
 import { useDashboardData } from '@/hooks/useProducts';
+import { pushLayer } from '@/native/backStack';
 
 export function BottomNav() {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -11,6 +12,13 @@ export function BottomNav() {
   const { stats } = useDashboardData();
   const location = useLocation();
   const alerts = stats.lowStockCount + stats.outOfStockCount;
+
+  // Mientras la hoja está abierta, el botón atrás de Android la cierra en
+  // lugar de navegar hacia atrás, igual que hacen los modales.
+  useEffect(() => {
+    if (!menuOpen) return;
+    return pushLayer(() => setMenuOpen(false));
+  }, [menuOpen]);
 
   const primary = NAV_ITEMS.filter((i) => i.primary);
   const secondary = NAV_ITEMS.filter((i) => !i.primary);

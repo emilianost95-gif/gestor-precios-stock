@@ -11,6 +11,7 @@ import {
 import type {
   ActivityKind,
   ActivityLog,
+  Batch,
   Category,
   DatabaseSnapshot,
   MovementType,
@@ -27,6 +28,27 @@ import { buildDemoSnapshot, buildEmptySnapshot } from '@/data/demoData';
 import { createId, nowISO } from '@/utils/id';
 import { normalizeText } from '@/utils/format';
 import type { ParsedProductRow } from '@/services/csvService';
+import {
+  DEFAULT_IMPORT_STRATEGY,
+  buildImportPlan,
+  type ImportPlan,
+} from '@/services/importPlanner';
+import { mergeSnapshots, type MergeConflictPolicy } from '@/services/backupService';
+import {
+  applyConsumption,
+  applyReturn,
+  batchMethodOf,
+  batchStockOf,
+  buildBatch,
+  buildInitialBatches,
+  describeShortfall,
+  findStockMismatches,
+  planConsumption,
+  planReturn,
+  syncProductStock,
+  usesBatches,
+  type NewBatchInput,
+} from '@/services/batchService';
 
 /** Datos que la UI envía para crear/editar un producto (sin ids ni fechas). */
 export type ProductInput = Omit<Product, 'id' | 'createdAt' | 'updatedAt'>;
@@ -36,14 +58,43 @@ export type SupplierInput = Omit<Supplier, 'id' | 'createdAt' | 'updatedAt'>;
 export interface ImportSummary {
   created: number;
   updated: number;
+  ignored: number;
+  errors: number;
+  stockChanged: number;
   categoriesCreated: number;
   suppliersCreated: number;
+}
+
+export interface MergeSummary {
+  created: number;
+  updated: number;
+  kept: number;
+}
+
+export interface MovementResult {
+  ok: boolean;
+  /** Mensaje listo para mostrarle al usuario cuando `ok` es false. */
+  error?: string;
+  /** Costo real de la mercadería movida, si el producto usa lotes. */
+  totalCost?: number;
+  previousStock?: number;
+  resultingStock?: number;
+}
+
+export interface MigrationResult {
+  ok: boolean;
+  created: number;
+  units: number;
+  /** Descuadres detectados DESPUÉS de migrar. Si hay, la migración se aborta. */
+  mismatches: number;
+  error?: string;
 }
 
 interface StoreState {
   products: Product[];
   categories: Category[];
   suppliers: Supplier[];
+  batches: Batch[];
   movements: StockMovement[];
   priceChanges: PriceChange[];
   activity: ActivityLog[];
@@ -60,6 +111,14 @@ interface StoreActions {
   deleteProduct: (id: string) => void;
   duplicateProduct: (id: string) => Product | null;
   updateSalePrice: (id: string, newPrice: number) => void;
+  /**
+   * Registra un movimiento de stock.
+   *
+   * Si el producto trabaja con lotes, la operación se PLANIFICA completa
+   * (qué sale de qué lote y a qué costo) y sólo entonces se aplica: nunca
+   * queda un lote descontado y otro sin descontar. Si no alcanza el stock,
+   * devuelve `ok: false` y no toca nada.
+   */
   registerMovement: (args: {
     productId: string;
     type: MovementType;
@@ -67,7 +126,18 @@ interface StoreActions {
     /** Sólo para 'ajuste': valor absoluto al que se fija el stock. */
     absoluteStock?: number;
     note?: string;
-  }) => void;
+    /** Datos del lote a crear, en las entradas de productos con lotes. */
+    batch?: Omit<NewBatchInput, 'productId' | 'quantity'>;
+    /** Devoluciones: lote del que salió originalmente, si se conoce. */
+    originalBatchId?: string;
+  }) => MovementResult;
+  /** Crea un lote nuevo (ingreso de mercadería) y actualiza el stock. */
+  createBatch: (input: NewBatchInput) => Batch | null;
+  /** Edita los datos descriptivos de un lote. La cantidad se ajusta con cuidado. */
+  updateBatch: (id: string, patch: Partial<Omit<Batch, 'id' | 'productId' | 'createdAt'>>) => void;
+  deleteBatch: (id: string) => void;
+  /** Activa lotes sobre el stock que ya existe. Devuelve el resultado de la migración. */
+  migrateToBatches: (productIds?: string[]) => MigrationResult;
   createCategory: (input: Partial<CategoryInput> & { name: string }) => Category;
   updateCategory: (id: string, input: Partial<CategoryInput>) => void;
   deleteCategory: (id: string) => void;
@@ -90,8 +160,16 @@ interface StoreActions {
   /** Devuelve la demo a su estado inicial sin salir del modo. */
   resetDemoData: () => void;
   clearAllData: () => void;
+  /**
+   * Aplica un plan de importación ya revisado y confirmado por el usuario.
+   * Es el único camino por el que un CSV puede modificar productos.
+   */
+  applyImportPlan: (plan: ImportPlan) => ImportSummary;
+  /** Atajo histórico: arma el plan por defecto (crear y actualizar) y lo aplica. */
   importProducts: (rows: ParsedProductRow[]) => ImportSummary;
   restoreSnapshot: (snapshot: DatabaseSnapshot) => void;
+  /** Integra un respaldo con los datos actuales, sin borrar nada. */
+  mergeSnapshot: (incoming: DatabaseSnapshot, policy: MergeConflictPolicy) => MergeSummary;
   getSnapshot: () => DatabaseSnapshot;
   priceHistoryFor: (productId: string) => PriceChange[];
   movementsFor: (productId: string) => StockMovement[];
@@ -109,6 +187,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [batches, setBatches] = useState<Batch[]>([]);
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [priceChanges, setPriceChanges] = useState<PriceChange[]>([]);
   const [activity, setActivity] = useState<ActivityLog[]>([]);
@@ -131,6 +210,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setProducts(snapshot.products);
     setCategories(snapshot.categories);
     setSuppliers(snapshot.suppliers);
+    // Un snapshot v1 no trae lotes: se hidrata vacío y los productos siguen
+    // funcionando con su `stock` de siempre.
+    setBatches(snapshot.batches ?? []);
     setMovements(snapshot.movements);
     setPriceChanges(snapshot.priceChanges);
     setActivity(snapshot.activity);
@@ -195,6 +277,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (hydrated.current && canPersist.current) void dataSource.saveSuppliers(suppliers);
   }, [suppliers]);
   useEffect(() => {
+    if (hydrated.current && canPersist.current) void dataSource.saveBatches(batches);
+  }, [batches]);
+  useEffect(() => {
     if (hydrated.current && canPersist.current) void dataSource.saveMovements(movements);
   }, [movements]);
   useEffect(() => {
@@ -227,6 +312,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const pushPriceChange = useCallback((change: PriceChange) => {
     setPriceChanges((prev) => [change, ...prev].slice(0, MAX_PRICE_CHANGES));
   }, []);
+
+  /** Mensaje de actividad de un movimiento, en las palabras del usuario. */
+  const logMovement = useCallback(
+    (type: MovementType, productName: string, quantity: number, resulting: number, productId: string) => {
+      const message =
+        type === 'entrada'
+          ? `Se agregaron ${quantity} unidades de ${productName}`
+          : type === 'venta'
+            ? `Se vendieron ${quantity} unidades de ${productName}`
+            : type === 'devolucion'
+              ? `Se registró una devolución de ${quantity} unidades de ${productName}`
+              : `Se ajustó el stock de ${productName} a ${resulting}`;
+      log('stock.movimiento', message, productId);
+    },
+    [log],
+  );
 
   /* ------------------------------------------------------------------ */
   /* Productos                                                           */
@@ -368,29 +469,114 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* Stock                                                               */
   /* ------------------------------------------------------------------ */
   const registerMovement = useCallback<StoreActions['registerMovement']>(
-    ({ productId, type, quantity, absoluteStock, note }) => {
+    ({ productId, type, quantity, absoluteStock, note, batch: batchInput, originalBatchId }) => {
       const product = products.find((p) => p.id === productId);
-      if (!product) return;
+      if (!product) return { ok: false, error: 'No se encontró el producto.' };
 
       const date = nowISO();
-      const previousStock = product.stock;
+      const method = batchMethodOf(settings);
+      const withBatches = usesBatches(batches, productId);
+
+      // Con lotes, el stock del que se parte es el de los lotes: es la fuente
+      // de verdad para esos productos.
+      const previousStock = withBatches ? batchStockOf(batches, productId) : product.stock;
+
       let resultingStock: number;
       if (type === 'ajuste') {
         resultingStock = Math.max(0, absoluteStock ?? previousStock);
       } else if (type === 'venta') {
-        resultingStock = Math.max(0, previousStock - quantity);
+        resultingStock = previousStock - quantity;
       } else {
         resultingStock = previousStock + quantity;
       }
 
-      if (resultingStock === previousStock && type === 'ajuste') return;
+      if (resultingStock === previousStock) {
+        return { ok: true, previousStock, resultingStock, totalCost: 0 };
+      }
 
-      const realQuantity = type === 'ajuste' ? Math.abs(resultingStock - previousStock) : quantity;
+      /* ---------------- Sin lotes: comportamiento de siempre ---------------- */
+      if (!withBatches) {
+        // Nunca stock negativo, igual que antes.
+        const safeResulting = Math.max(0, resultingStock);
+        const realQuantity =
+          type === 'ajuste' ? Math.abs(safeResulting - previousStock) : quantity;
 
+        setProducts((prev) =>
+          prev.map((p) => (p.id === productId ? { ...p, stock: safeResulting, updatedAt: date } : p)),
+        );
+        pushMovement({
+          id: createId('mov'),
+          productId,
+          productName: product.name,
+          type,
+          quantity: realQuantity,
+          previousStock,
+          resultingStock: safeResulting,
+          note,
+          date,
+          createdAt: date,
+          updatedAt: date,
+        });
+        logMovement(type, product.name, realQuantity, safeResulting, productId);
+        return { ok: true, previousStock, resultingStock: safeResulting };
+      }
+
+      /* ---------------- Con lotes: planificar y recién ahí aplicar ---------- */
+      const isExit = resultingStock < previousStock;
+      let nextBatches = batches;
+      let lines: StockMovement['batchLines'] = undefined;
+      let totalCost: number | undefined;
+
+      if (isExit) {
+        const salida = previousStock - resultingStock;
+        const plan = planConsumption(batches, productId, salida, method);
+        if (!plan.ok) {
+          // No se ejecuta nada parcialmente: o sale completo o no sale.
+          return { ok: false, error: describeShortfall(plan), previousStock };
+        }
+        nextBatches = applyConsumption(batches, plan, date);
+        lines = plan.lines;
+        totalCost = plan.totalCost;
+      } else if (type === 'devolucion') {
+        const plan = planReturn(batches, product, resultingStock - previousStock, date, originalBatchId);
+        if (!plan.ok) return { ok: false, error: 'No se pudo registrar la devolución.', previousStock };
+        nextBatches = applyReturn(batches, plan, date);
+        lines = plan.lines;
+        totalCost = plan.totalCost;
+      } else {
+        // Entrada o ajuste hacia arriba: entra mercadería nueva, entra en un
+        // lote propio. Dos compras a distinto costo no se promedian.
+        const entrada = resultingStock - previousStock;
+        const nuevo = buildBatch(
+          batches,
+          {
+            productId,
+            quantity: entrada,
+            unitCost: batchInput?.unitCost ?? product.purchasePrice,
+            receivedAt: batchInput?.receivedAt,
+            expiresAt: batchInput?.expiresAt,
+            supplierBatchNumber: batchInput?.supplierBatchNumber,
+            purchaseReference:
+              batchInput?.purchaseReference ?? (type === 'ajuste' ? 'Ajuste de inventario' : undefined),
+            supplierId: batchInput?.supplierId ?? product.supplierId,
+          },
+          date,
+        );
+        nextBatches = [...batches, nuevo];
+        lines = [
+          { batchId: nuevo.id, batchCode: nuevo.code, quantity: entrada, unitCost: nuevo.unitCost },
+        ];
+        totalCost = Math.round(entrada * nuevo.unitCost * 100) / 100;
+      }
+
+      // El stock del producto se deriva de los lotes, nunca se escribe a mano.
+      const finalStock = batchStockOf(nextBatches, productId);
+      const realQuantity = Math.abs(finalStock - previousStock);
+
+      setBatches(nextBatches);
       setProducts((prev) =>
-        prev.map((p) => (p.id === productId ? { ...p, stock: resultingStock, updatedAt: date } : p)),
+        prev.map((p) => (p.id === productId ? { ...p, stock: finalStock, updatedAt: date } : p)),
       );
-
       pushMovement({
         id: createId('mov'),
         productId,
@@ -398,24 +584,135 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         type,
         quantity: realQuantity,
         previousStock,
-        resultingStock,
+        resultingStock: finalStock,
         note,
         date,
+        batchLines: lines,
+        totalCost,
         createdAt: date,
         updatedAt: date,
       });
-
-      const message =
-        type === 'entrada'
-          ? `Se agregaron ${realQuantity} unidades de ${product.name}`
-          : type === 'venta'
-            ? `Se vendieron ${realQuantity} unidades de ${product.name}`
-            : type === 'devolucion'
-              ? `Se registró una devolución de ${realQuantity} unidades de ${product.name}`
-              : `Se ajustó el stock de ${product.name} a ${resultingStock}`;
-      log('stock.movimiento', message, productId);
+      logMovement(type, product.name, realQuantity, finalStock, productId);
+      return { ok: true, previousStock, resultingStock: finalStock, totalCost };
     },
-    [products, log, pushMovement],
+    [products, batches, settings, logMovement, pushMovement],
+  );
+
+  /* ------------------------------------------------------------------ */
+  /* Lotes                                                               */
+  /* ------------------------------------------------------------------ */
+  const createBatch = useCallback<StoreActions['createBatch']>(
+    (input) => {
+      const product = products.find((p) => p.id === input.productId);
+      if (!product) return null;
+      if (!Number.isFinite(input.quantity) || input.quantity <= 0) return null;
+
+      const date = nowISO();
+      const previousStock = usesBatches(batches, input.productId)
+        ? batchStockOf(batches, input.productId)
+        : product.stock;
+
+      // Primer lote de un producto que ya tenía stock: ese stock previo se
+      // conserva en un lote inicial para que no desaparezca al activar lotes.
+      const seed = usesBatches(batches, input.productId)
+        ? batches
+        : [...batches, ...buildInitialBatches([product], batches, date, [product.id])];
+
+      const nuevo = buildBatch(seed, input, date);
+      const nextBatches = [...seed, nuevo];
+      const finalStock = batchStockOf(nextBatches, input.productId);
+
+      setBatches(nextBatches);
+      setProducts((prev) =>
+        prev.map((p) => (p.id === input.productId ? { ...p, stock: finalStock, updatedAt: date } : p)),
+      );
+      pushMovement({
+        id: createId('mov'),
+        productId: input.productId,
+        productName: product.name,
+        type: 'entrada',
+        quantity: Math.abs(finalStock - previousStock),
+        previousStock,
+        resultingStock: finalStock,
+        note: `Ingreso del lote ${nuevo.code}`,
+        date,
+        batchLines: [
+          { batchId: nuevo.id, batchCode: nuevo.code, quantity: nuevo.initialQuantity, unitCost: nuevo.unitCost },
+        ],
+        totalCost: Math.round(nuevo.initialQuantity * nuevo.unitCost * 100) / 100,
+        createdAt: date,
+        updatedAt: date,
+      });
+      log('lote.creado', `Se creó el lote ${nuevo.code} de ${product.name}`, nuevo.id);
+      return nuevo;
+    },
+    [products, batches, log, pushMovement],
+  );
+
+  const updateBatch = useCallback<StoreActions['updateBatch']>(
+    (id, patch) => {
+      const date = nowISO();
+      const current = batches.find((b) => b.id === id);
+      if (!current) return;
+
+      const nextBatches = batches.map((b) => (b.id === id ? { ...b, ...patch, updatedAt: date } : b));
+      setBatches(nextBatches);
+      // Si cambió la cantidad disponible, el stock del producto la sigue.
+      setProducts((prev) => syncProductStock(prev, nextBatches, date));
+      log('lote.editado', `Se editó el lote ${current.code}`, id);
+    },
+    [batches, log],
+  );
+
+  const deleteBatch = useCallback<StoreActions['deleteBatch']>(
+    (id) => {
+      const date = nowISO();
+      const current = batches.find((b) => b.id === id);
+      if (!current) return;
+      const nextBatches = batches.filter((b) => b.id !== id);
+      setBatches(nextBatches);
+      setProducts((prev) => syncProductStock(prev, nextBatches, date));
+      log('lote.eliminado', `Se eliminó el lote ${current.code}`, id);
+    },
+    [batches, log],
+  );
+
+  /**
+   * Activa lotes sobre el stock que ya existía.
+   *
+   * Después de crear los lotes iniciales compara el stock viejo contra la suma
+   * de los lotes. Si no coinciden, NO aplica nada y devuelve el error: es
+   * preferible no migrar a migrar mal.
+   */
+  const migrateToBatches = useCallback<StoreActions['migrateToBatches']>(
+    (productIds) => {
+      const date = nowISO();
+      const created = buildInitialBatches(products, batches, date, productIds);
+      if (created.length === 0) {
+        return { ok: true, created: 0, units: 0, mismatches: 0 };
+      }
+
+      const nextBatches = [...batches, ...created];
+      const mismatches = findStockMismatches(products, nextBatches);
+      if (mismatches.length > 0) {
+        return {
+          ok: false,
+          created: 0,
+          units: 0,
+          mismatches: mismatches.length,
+          error: `La migración se detuvo: ${mismatches.length} producto(s) quedarían con el stock descuadrado (por ejemplo ${mismatches[0].productName}: ${mismatches[0].productStock} vs ${mismatches[0].batchStock}). No se modificó nada.`,
+        };
+      }
+
+      const units = created.reduce((sum, b) => sum + b.initialQuantity, 0);
+      setBatches(nextBatches);
+      log(
+        'lotes.migrados',
+        `Se activaron lotes en ${created.length} producto${created.length === 1 ? '' : 's'} (${units} unidades)`,
+      );
+      return { ok: true, created: created.length, units, mismatches: 0 };
+    },
+    [products, batches, log],
   );
 
   /* ------------------------------------------------------------------ */
@@ -660,12 +957,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [applySnapshot, log],
   );
 
-  const importProducts = useCallback<StoreActions['importProducts']>(
-    (rows) => {
+  const applyImportPlan = useCallback<StoreActions['applyImportPlan']>(
+    (plan) => {
       const date = nowISO();
       const summary: ImportSummary = {
         created: 0,
         updated: 0,
+        ignored: plan.counts.ignorar,
+        errors: plan.counts.error,
+        stockChanged: 0,
         categoriesCreated: 0,
         suppliersCreated: 0,
       };
@@ -673,6 +973,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const nextCategories = [...categories];
       const nextSuppliers = [...suppliers];
       const nextProducts = [...products];
+      const newMovements: StockMovement[] = [];
+      const newPriceChanges: PriceChange[] = [];
 
       const findOrCreateCategory = (name: string): string | null => {
         if (!name.trim()) return null;
@@ -705,61 +1007,166 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return created.id;
       };
 
-      for (const row of rows) {
+      for (const item of plan.items) {
+        if (item.action !== 'crear' && item.action !== 'actualizar') continue;
+        const { row } = item;
         const categoryId = findOrCreateCategory(row.categoryName);
         const supplierId = findOrCreateSupplier(row.supplierName);
-        const index = nextProducts.findIndex(
-          (p) =>
-            normalizeText(p.name) === normalizeText(row.name) ||
-            (!!row.barcode && !!p.barcode && normalizeText(p.barcode) === normalizeText(row.barcode)),
-        );
 
-        if (index >= 0) {
+        if (item.action === 'actualizar' && item.existingId) {
+          const index = nextProducts.findIndex((p) => p.id === item.existingId);
+          if (index < 0) continue;
+          const previous = nextProducts[index];
+
           nextProducts[index] = {
-            ...nextProducts[index],
+            ...previous,
             name: row.name,
-            barcode: row.barcode || nextProducts[index].barcode,
-            categoryId: categoryId ?? nextProducts[index].categoryId,
-            supplierId: supplierId ?? nextProducts[index].supplierId,
+            barcode: row.barcode || previous.barcode,
+            categoryId: categoryId ?? previous.categoryId,
+            supplierId: supplierId ?? previous.supplierId,
             purchasePrice: row.purchasePrice,
             salePrice: row.salePrice,
-            stock: row.stock,
-            minStock: row.minStock,
+            // El stock viene del plan, nunca directo del CSV: es el plan el
+            // que sabe si había que reemplazar, sumar o no tocar nada.
+            stock: item.resultingStock,
+            minStock: row.hasMinStock ? row.minStock : previous.minStock,
             unit: row.unit,
-            description: row.description || nextProducts[index].description,
+            description: row.description || previous.description,
+            imageUrl: row.imageUrl || previous.imageUrl,
             updatedAt: date,
           };
           summary.updated += 1;
-        } else {
-          nextProducts.unshift({
-            id: createId('p'),
-            name: row.name,
-            barcode: row.barcode || undefined,
-            categoryId,
-            supplierId,
-            purchasePrice: row.purchasePrice,
-            salePrice: row.salePrice,
-            stock: row.stock,
-            minStock: row.minStock,
-            unit: row.unit,
-            description: row.description || undefined,
+
+          if (previous.salePrice !== row.salePrice) {
+            newPriceChanges.push({
+              id: createId('prc'),
+              productId: previous.id,
+              productName: row.name,
+              previousPrice: previous.salePrice,
+              newPrice: row.salePrice,
+              date,
+              createdAt: date,
+              updatedAt: date,
+            });
+          }
+
+          if (item.resultingStock !== previous.stock) {
+            summary.stockChanged += 1;
+            const suma = plan.strategy === 'sumar-stock';
+            newMovements.push({
+              id: createId('mov'),
+              productId: previous.id,
+              productName: row.name,
+              type: suma ? 'entrada' : 'ajuste',
+              quantity: Math.abs(item.resultingStock - previous.stock),
+              previousStock: previous.stock,
+              resultingStock: item.resultingStock,
+              note: suma
+                ? `Importación CSV — se sumaron ${row.stock} al stock`
+                : `Importación CSV — stock ajustado a ${item.resultingStock}`,
+              date,
+              createdAt: date,
+              updatedAt: date,
+            });
+          }
+          continue;
+        }
+
+        const product: Product = {
+          id: createId('p'),
+          name: row.name,
+          barcode: row.barcode || undefined,
+          categoryId,
+          supplierId,
+          purchasePrice: row.purchasePrice,
+          salePrice: row.salePrice,
+          stock: item.resultingStock,
+          minStock: row.hasMinStock ? row.minStock : settings.defaultMinStock,
+          unit: row.unit,
+          description: row.description || undefined,
+          imageUrl: row.imageUrl || undefined,
+          createdAt: date,
+          updatedAt: date,
+        };
+        nextProducts.unshift(product);
+        summary.created += 1;
+
+        if (product.stock > 0) {
+          summary.stockChanged += 1;
+          newMovements.push({
+            id: createId('mov'),
+            productId: product.id,
+            productName: product.name,
+            type: 'entrada',
+            quantity: product.stock,
+            previousStock: 0,
+            resultingStock: product.stock,
+            note: 'Stock inicial (importación CSV)',
+            date,
             createdAt: date,
             updatedAt: date,
           });
-          summary.created += 1;
         }
       }
 
       setCategories(nextCategories);
       setSuppliers(nextSuppliers);
       setProducts(nextProducts);
+      if (newMovements.length > 0) {
+        setMovements((prev) => [...newMovements, ...prev].slice(0, MAX_MOVEMENTS));
+      }
+      if (newPriceChanges.length > 0) {
+        setPriceChanges((prev) => [...newPriceChanges, ...prev].slice(0, MAX_PRICE_CHANGES));
+      }
       log(
         'datos.importados',
-        `Se importaron ${summary.created} productos nuevos y se actualizaron ${summary.updated}`,
+        `Importación CSV (${plan.strategy}): ${summary.created} creados, ${summary.updated} actualizados, ${summary.ignored} ignorados, ${summary.errors} con errores`,
       );
       return summary;
     },
-    [products, categories, suppliers, log],
+    [products, categories, suppliers, settings.defaultMinStock, log],
+  );
+
+  const importProducts = useCallback<StoreActions['importProducts']>(
+    (rows) =>
+      applyImportPlan(buildImportPlan({ rows, products, strategy: DEFAULT_IMPORT_STRATEGY })),
+    [applyImportPlan, products],
+  );
+
+  const mergeSnapshot = useCallback<StoreActions['mergeSnapshot']>(
+    (incoming, policy) => {
+      const current: DatabaseSnapshot = {
+        version: SCHEMA_VERSION,
+        exportedAt: nowISO(),
+        products,
+        categories,
+        suppliers,
+        batches,
+        movements,
+        priceChanges,
+        activity,
+        settings,
+      };
+      const { snapshot, created, updated, kept } = mergeSnapshots(current, incoming, policy);
+      applySnapshot(snapshot);
+      log(
+        'datos.restaurados',
+        `Se fusionó un respaldo: ${created} productos nuevos, ${updated} actualizados, ${kept} sin cambios`,
+      );
+      return { created, updated, kept };
+    },
+    [
+      products,
+      categories,
+      suppliers,
+      batches,
+      movements,
+      priceChanges,
+      activity,
+      settings,
+      applySnapshot,
+      log,
+    ],
   );
 
   const getSnapshot = useCallback<StoreActions['getSnapshot']>(
@@ -769,12 +1176,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       products,
       categories,
       suppliers,
+      batches,
       movements,
       priceChanges,
       activity,
       settings,
     }),
-    [products, categories, suppliers, movements, priceChanges, activity, settings],
+    [products, categories, suppliers, batches, movements, priceChanges, activity, settings],
   );
 
   const priceHistoryFor = useCallback(
@@ -792,6 +1200,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       products,
       categories,
       suppliers,
+      batches,
       movements,
       priceChanges,
       activity,
@@ -805,6 +1214,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       duplicateProduct,
       updateSalePrice,
       registerMovement,
+      createBatch,
+      updateBatch,
+      deleteBatch,
+      migrateToBatches,
       applyBulkPriceUpdate,
       applyBulkMinStock,
       createCategory,
@@ -818,8 +1231,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       exitDemoMode,
       resetDemoData,
       clearAllData,
+      applyImportPlan,
       importProducts,
       restoreSnapshot,
+      mergeSnapshot,
       getSnapshot,
       priceHistoryFor,
       movementsFor,
@@ -828,6 +1243,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       products,
       categories,
       suppliers,
+      batches,
       movements,
       priceChanges,
       activity,
@@ -840,6 +1256,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       duplicateProduct,
       updateSalePrice,
       registerMovement,
+      createBatch,
+      updateBatch,
+      deleteBatch,
+      migrateToBatches,
       applyBulkPriceUpdate,
       applyBulkMinStock,
       createCategory,
@@ -853,8 +1273,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       exitDemoMode,
       resetDemoData,
       clearAllData,
+      applyImportPlan,
       importProducts,
       restoreSnapshot,
+      mergeSnapshot,
       getSnapshot,
       priceHistoryFor,
       movementsFor,

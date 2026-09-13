@@ -18,17 +18,15 @@ import { Button, IconButton } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ListSkeleton } from '@/components/ui/Skeleton';
 import { ImportCSVModal } from '@/components/products/ImportCSVModal';
+import { ExportCSVModal } from '@/components/products/ExportCSVModal';
 import { useStore } from '@/context/StoreContext';
 import { useRegisterCopilotContext } from '@/context/CopilotContext';
 import { useProductActions } from '@/context/ProductActionsContext';
 import { useCurrency } from '@/hooks/useCurrency';
 import { useDebounce } from '@/hooks/useDebounce';
 import { useFilteredProducts } from '@/hooks/useProducts';
-import { productsToCSV } from '@/services/csvService';
-import { useToast } from '@/context/ToastContext';
 import type { ProductFilters, SortField, StockFilter } from '@/types';
 import { formatNumber, formatRelative } from '@/utils/format';
-import { describeSaveOutcome, downloadTextFile, timestampedFilename } from '@/utils/file';
 
 const STOCK_FILTERS: { value: StockFilter; label: string }[] = [
   { value: 'todos', label: 'Todos' },
@@ -46,11 +44,10 @@ const SORT_OPTIONS: { value: SortField; label: string }[] = [
 ];
 
 export function ProductsPage() {
-  const { loading, products, categories, suppliers } = useStore();
+  const { loading, products, categories } = useStore();
   const { newProduct, editProduct, editPrice, editStock, viewProduct, duplicateProduct, deleteProduct } =
     useProductActions();
   const { money } = useCurrency();
-  const toast = useToast();
 
   // El Copiloto puede abrir esta pantalla ya filtrada: /productos?stock=bajo
   const [searchParams, setSearchParams] = useSearchParams();
@@ -67,6 +64,7 @@ export function ProductsPage() {
     () => Boolean(searchParams.get('stock') || searchParams.get('categoria')),
   );
   const [importOpen, setImportOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
 
   // Si llega un filtro por la URL se aplica una vez y la URL queda limpia.
   useEffect(() => {
@@ -104,23 +102,14 @@ export function ProductsPage() {
     }
   };
 
-  const handleExport = async () => {
-    if (products.length === 0) {
-      toast.warning('No hay productos', 'Creá al menos un producto antes de exportar.');
-      return;
-    }
-    try {
-      const outcome = await downloadTextFile(
-        timestampedFilename('productos', 'csv'),
-        productsToCSV(products, categories, suppliers),
-        'text/csv',
-        true,
-      );
-      toast.success('CSV exportado', `${products.length} productos. ${describeSaveOutcome(outcome)}`);
-    } catch {
-      toast.error('No se pudo guardar el archivo');
-    }
-  };
+  /** Texto corto que describe el filtro activo, para el diálogo de exportación. */
+  const filterLabel = [
+    debouncedSearch ? `búsqueda "${debouncedSearch}"` : '',
+    categoryId !== 'todas' ? categories.find((c) => c.id === categoryId)?.name : '',
+    stock !== 'todos' ? STOCK_FILTERS.find((f) => f.value === stock)?.label.toLowerCase() : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <div className="space-y-4">
@@ -134,8 +123,13 @@ export function ProductsPage() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" size="sm" onClick={handleExport} icon={<Download className="h-4 w-4" />}>
-            Exportar CSV
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setExportOpen(true)}
+            icon={<Download className="h-4 w-4" />}
+          >
+            Exportar
           </Button>
           <Button
             variant="secondary"
@@ -532,6 +526,12 @@ export function ProductsPage() {
       </Card>
 
       <ImportCSVModal open={importOpen} onClose={() => setImportOpen(false)} />
+      <ExportCSVModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        visibleProducts={filtered}
+        visibleLabel={filterLabel || undefined}
+      />
     </div>
   );
 }

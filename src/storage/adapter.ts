@@ -42,6 +42,7 @@ export const STORAGE_KEYS = {
   products: 'gps:products',
   categories: 'gps:categories',
   suppliers: 'gps:suppliers',
+  batches: 'gps:batches',
   movements: 'gps:movements',
   priceChanges: 'gps:price-changes',
   activity: 'gps:activity',
@@ -53,5 +54,11 @@ export type StorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS];
 
 export const ALL_STORAGE_KEYS: string[] = Object.values(STORAGE_KEYS);
 
-/** Versión del esquema persistido; sirve para migraciones futuras. */
-export const SCHEMA_VERSION = 1;
+/**
+ * Versión del esquema persistido.
+ *
+ * v1 → v2: se agregó la colección de lotes (`gps:batches`). La migración es
+ * puramente aditiva: un espacio v1 se lee sin lotes y sigue funcionando igual.
+ * Nadie pierde datos por abrir la versión nueva.
+ */
+export const SCHEMA_VERSION = 2;

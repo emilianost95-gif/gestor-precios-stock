@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultMinStock: 5,
   lowStockAlerts: true,
   confirmBeforeDelete: true,
+  batchMethod: 'FIFO',
+  expiryAlertDays: 7,
   updatedAt: new Date(0).toISOString(),
 };
 

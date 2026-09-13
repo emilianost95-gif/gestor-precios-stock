@@ -12,7 +12,13 @@ export function Card({ children, className = '', as: Tag = 'div', ...rest }: Car
   return (
     <Tag
       {...rest}
-      className={`rounded-2xl border border-slate-200 bg-white shadow-card dark:border-slate-800 dark:bg-slate-900 ${className}`}
+      /*
+       * `min-w-0`: una tarjeta nunca debe estirar a su contenedor. Sin esto,
+       * dentro de una grilla el ancho mínimo del contenido (un título con
+       * `truncate`, una fila que no envuelve) empuja la columna y aparece
+       * scroll horizontal en pantallas chicas.
+       */
+      className={`min-w-0 rounded-2xl border border-slate-200 bg-white shadow-card dark:border-slate-800 dark:bg-slate-900 ${className}`}
     >
       {children}
     </Tag>
@@ -36,7 +42,7 @@ export function CardHeader({ title, subtitle, action, icon }: CardHeaderProps) {
           {subtitle && <p className="truncate text-xs text-slate-500 dark:text-slate-400">{subtitle}</p>}
         </div>
       </div>
-      {action}
+      {action && <div className="shrink-0">{action}</div>}
     </div>
   );
 }

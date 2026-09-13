@@ -4,8 +4,19 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { useStore } from '@/context/StoreContext';
 import { useToast } from '@/context/ToastContext';
+import { useCurrency } from '@/hooks/useCurrency';
+import { BatchStatusBadge } from '@/components/batches/ProductBatches';
+import {
+  batchMethodOf,
+  batchStatus,
+  batchStockOf,
+  describeExpiry,
+  expiryAlertDaysOf,
+  planConsumption,
+  usesBatches,
+} from '@/services/batchService';
 import { MOVEMENT_TYPES, type MovementType, type Product } from '@/types';
-import { formatDateTime, formatNumber } from '@/utils/format';
+import { formatDate, formatDateTime, formatNumber } from '@/utils/format';
 import { validateQuantityInput } from '@/utils/validation';
 
 interface StockMovementModalProps {
@@ -25,8 +36,11 @@ const MODE_LABEL: Record<Mode, string> = {
 const QUICK_STEPS = [1, 5, 10, 20];
 
 export function StockMovementModal({ open, onClose, product }: StockMovementModalProps) {
-  const { registerMovement, movementsFor } = useStore();
+  const { registerMovement, movementsFor, batches, settings } = useStore();
   const toast = useToast();
+  const { money } = useCurrency();
+  const method = batchMethodOf(settings);
+  const alertDays = expiryAlertDaysOf(settings);
 
   const [mode, setMode] = useState<Mode>('sumar');
   const [quantity, setQuantity] = useState('1');
@@ -62,6 +76,25 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
     if (mode === 'restar') return Math.max(0, product.stock - parsed);
     return Math.max(0, parsed);
   }, [product, quantity, mode]);
+
+  /* --- Lotes: qué va a salir y a qué costo --- */
+  const conLotes = product ? usesBatches(batches, product.id) : false;
+  const stockLotes = product && conLotes ? batchStockOf(batches, product.id) : 0;
+
+  const salida = useMemo(() => {
+    if (!product || !conLotes) return null;
+    const parsed = Number(quantity.replace(',', '.'));
+    if (!Number.isFinite(parsed) || parsed <= 0) return null;
+    const cantidad =
+      mode === 'restar' ? parsed : mode === 'fijar' && parsed < stockLotes ? stockLotes - parsed : 0;
+    if (cantidad <= 0) return null;
+    return planConsumption(batches, product.id, cantidad, method);
+  }, [product, conLotes, quantity, mode, stockLotes, batches, method]);
+
+  const loteSugerido = useMemo(() => {
+    if (!salida || salida.lines.length === 0) return null;
+    return batches.find((b) => b.id === salida.lines[0].batchId) ?? null;
+  }, [salida, batches]);
 
   if (!product) return null;
 
@@ -99,13 +132,17 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
         onClose();
         return;
       }
-      registerMovement({
+      const result = registerMovement({
         productId: product.id,
         type: 'ajuste',
         quantity: Math.abs(parsed - product.stock),
         absoluteStock: parsed,
         note: note.trim() || undefined,
       });
+      if (!result.ok) {
+        setError(result.error ?? 'No se pudo ajustar el stock.');
+        return;
+      }
       toast.success('Stock ajustado', `${product.name}: ${product.stock} → ${parsed}`);
       onClose();
       return;
@@ -117,21 +154,35 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
       return;
     }
     if (mode === 'restar' && parsed.value > product.stock) {
-      setError(`No podés descontar más de ${formatNumber(product.stock)} unidades.`);
+      setError(
+        `Stock insuficiente. Disponible: ${formatNumber(product.stock)}. Solicitado: ${formatNumber(parsed.value)}.`,
+      );
       return;
     }
 
-    registerMovement({
+    const result = registerMovement({
       productId: product.id,
       type,
       quantity: parsed.value,
       note: note.trim() || undefined,
     });
+    if (!result.ok) {
+      // El store ya validó contra los lotes: no se ejecutó nada.
+      setError(result.error ?? 'No se pudo registrar el movimiento.');
+      return;
+    }
 
     const sign = mode === 'sumar' ? '+' : '-';
     toast.success(
       'Stock actualizado',
-      `${product.name}: ${formatNumber(product.stock)} ${sign}${formatNumber(parsed.value)} → ${formatNumber(resulting)}`,
+      [
+        `${product.name}: ${formatNumber(product.stock)} ${sign}${formatNumber(parsed.value)} → ${formatNumber(result.resultingStock ?? resulting)}`,
+        result.totalCost !== undefined && result.totalCost > 0
+          ? `Costo de la mercadería: ${money(result.totalCost)}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
     );
     onClose();
   };
@@ -286,6 +337,62 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
                 </button>
               ))}
             </div>
+          </div>
+        )}
+
+        {conLotes && (
+          <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Lotes · método {method}
+            </p>
+
+            {salida === null ? (
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                Este producto trabaja con lotes: {formatNumber(stockLotes)} unidades repartidas en sus
+                tandas. Al agregar stock se crea un lote nuevo con el costo actual; para cargar un costo o
+                un vencimiento distintos, usá <strong>Ingresar lote</strong> desde la ficha del producto.
+              </p>
+            ) : !salida.ok ? (
+              <p className="mt-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-800 dark:bg-red-950/50 dark:text-red-300">
+                Stock insuficiente. Disponible: {formatNumber(salida.available)}. Solicitado:{' '}
+                {formatNumber(salida.requested)}.
+              </p>
+            ) : (
+              <>
+                {loteSugerido && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Lote sugerido: {loteSugerido.code}
+                    </span>
+                    <BatchStatusBadge status={batchStatus(loteSugerido, alertDays, new Date())} />
+                    {loteSugerido.expiresAt && (
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        {formatDate(loteSugerido.expiresAt)} · {describeExpiry(loteSugerido, alertDays, new Date())}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <ul className="mt-2 space-y-1 text-xs">
+                  {salida.lines.map((line) => (
+                    <li
+                      key={line.batchId}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 dark:bg-slate-800/60"
+                    >
+                      <span className="text-slate-700 dark:text-slate-300">
+                        {formatNumber(line.quantity)} × lote {line.batchCode}
+                      </span>
+                      <span className="tabular-nums text-slate-500 dark:text-slate-400">
+                        {money(line.unitCost)} c/u
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+                  Costo real de esta salida:{' '}
+                  <strong className="tabular-nums">{money(salida.totalCost)}</strong>
+                </p>
+              </>
+            )}
           </div>
         )}
 

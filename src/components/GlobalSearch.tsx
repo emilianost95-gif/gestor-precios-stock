@@ -1,18 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Barcode, DollarSign, Package, Search, X } from 'lucide-react';
 import { useProductViews } from '@/hooks/useProducts';
+import { useStore } from '@/context/StoreContext';
 import { useProductActions } from '@/context/ProductActionsContext';
 import { useCurrency } from '@/hooks/useCurrency';
 import { matchesSearch } from '@/services/productService';
 import { useDebounce } from '@/hooks/useDebounce';
+import {
+  batchMethodOf,
+  batchStatus,
+  describeExpiry,
+  expiryAlertDaysOf,
+  findBatchByLabel,
+  findBatchBySupplierNumber,
+  looksLikeBatchLabel,
+  suggestedBatch,
+} from '@/services/batchService';
+import { BatchStatusBadge } from '@/components/batches/ProductBatches';
 import { formatNumber } from '@/utils/format';
 
 const MAX_RESULTS = 8;
 
 export function GlobalSearch() {
   const products = useProductViews();
+  const { batches, settings } = useStore();
   const { viewProduct, editPrice, editStock } = useProductActions();
   const { money } = useCurrency();
+  const method = batchMethodOf(settings);
+  const alertDays = expiryAlertDaysOf(settings);
 
   const [term, setTerm] = useState('');
   const [open, setOpen] = useState(false);
@@ -21,10 +36,26 @@ export function GlobalSearch() {
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  /**
+   * Lo que se escanea puede ser el código del producto o una etiqueta interna
+   * de lote (LOT-20260912-001). En el segundo caso se resuelve el lote y se
+   * muestra directo su producto, sin obligar a navegar por varias pantallas.
+   */
+  const scannedBatch = useMemo(() => {
+    const raw = debounced.trim();
+    if (!raw) return null;
+    if (looksLikeBatchLabel(raw)) return findBatchByLabel(batches, raw);
+    return findBatchBySupplierNumber(batches, raw);
+  }, [debounced, batches]);
+
   const results = useMemo(() => {
     if (!debounced.trim()) return [];
+    if (scannedBatch) {
+      const owner = products.find((p) => p.id === scannedBatch.productId);
+      if (owner) return [owner];
+    }
     return products.filter((p) => matchesSearch(p, debounced)).slice(0, MAX_RESULTS);
-  }, [products, debounced]);
+  }, [products, debounced, scannedBatch]);
 
   useEffect(() => setActiveIndex(0), [debounced]);
 
@@ -179,6 +210,27 @@ export function GlobalSearch() {
                         </span>
                       )}
                     </span>
+                    {(() => {
+                      // Al escanear, lo primero que necesita ver el comerciante
+                      // es de qué lote tiene que sacar la mercadería.
+                      const lote =
+                        scannedBatch && scannedBatch.productId === product.id
+                          ? scannedBatch
+                          : suggestedBatch(batches, product.id, method);
+                      if (!lote) return null;
+                      return (
+                        <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          <BatchStatusBadge status={batchStatus(lote, alertDays, new Date())} />
+                          <span>
+                            {scannedBatch && scannedBatch.productId === product.id
+                              ? `Lote ${lote.code}`
+                              : `Lote sugerido ${lote.code} (${method})`}{' '}
+                            · {formatNumber(lote.availableQuantity)} disp. · {money(lote.unitCost)} c/u
+                          </span>
+                          {lote.expiresAt && <span>· {describeExpiry(lote, alertDays, new Date())}</span>}
+                        </span>
+                      );
+                    })()}
                   </span>
                 </button>
                 <button

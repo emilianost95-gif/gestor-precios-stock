@@ -1,5 +1,6 @@
 import type {
   ActivityLog,
+  Batch,
   Category,
   DatabaseSnapshot,
   PriceChange,
@@ -245,12 +246,64 @@ export function buildDemoSnapshot(): DatabaseSnapshot {
     })),
   ].sort((a, b) => b.date.localeCompare(a.date));
 
+  /**
+   * Lotes de demostración.
+   *
+   * Se generan a partir del stock real de cada producto y se parten en dos
+   * tandas, así la suma de los lotes SIEMPRE coincide con `product.stock`:
+   * la demo no puede mostrar el inventario descuadrado.
+   */
+  const batchSeed: Array<{ productId: string; split: number; costFactor: number; expiryDays?: number }> = [
+    // Perecederos: uno por vencer y otro con más plazo.
+    { productId: 'prd_leche', split: 0.4, costFactor: 0.92, expiryDays: 4 },
+    { productId: 'prd_yogurt', split: 0.5, costFactor: 0.9, expiryDays: -2 }, // vencido a propósito
+    { productId: 'prd_queso', split: 0.5, costFactor: 0.95, expiryDays: 20 },
+    // No perecederos: sólo cambia el costo entre tandas.
+    { productId: 'prd_arroz_1k', split: 0.5, costFactor: 0.88 },
+    { productId: 'prd_cola_15', split: 0.35, costFactor: 0.9 },
+  ];
+
+  const batches: Batch[] = [];
+  for (const seed of batchSeed) {
+    const product = byId.get(seed.productId);
+    if (!product || product.stock <= 0) continue;
+
+    const primera = Math.max(1, Math.round(product.stock * seed.split));
+    const segunda = product.stock - primera;
+    const tandas = segunda > 0 ? [primera, segunda] : [primera];
+
+    tandas.forEach((cantidad, i) => {
+      const recibido = daysAgo(20 - i * 9, 10);
+      const vence =
+        seed.expiryDays === undefined
+          ? undefined
+          : daysAgo(-(seed.expiryDays + i * 14), 23);
+      batches.push({
+        id: createId('lot'),
+        productId: product.id,
+        code: `#${String(i + 1).padStart(3, '0')}`,
+        initialQuantity: cantidad,
+        availableQuantity: cantidad,
+        // La primera tanda entró más barata que la última: es lo que hace
+        // que FIFO y LIFO den costos distintos y se note la diferencia.
+        unitCost: Math.round(product.purchasePrice * (i === 0 ? seed.costFactor : 1)),
+        receivedAt: recibido,
+        expiresAt: vence,
+        supplierId: product.supplierId,
+        purchaseReference: `Compra ${i === 0 ? 'anterior' : 'reciente'}`,
+        createdAt: recibido,
+        updatedAt: recibido,
+      });
+    });
+  }
+
   return {
     version: SCHEMA_VERSION,
     exportedAt: new Date().toISOString(),
     products,
     categories,
     suppliers,
+    batches,
     movements: movements.sort((a, b) => b.date.localeCompare(a.date)),
     priceChanges: priceChanges.sort((a, b) => b.date.localeCompare(a.date)),
     activity,
@@ -267,6 +320,7 @@ export function buildEmptySnapshot(): DatabaseSnapshot {
     products: [],
     categories: CATEGORY_SEED.map((c) => ({ ...c, createdAt: now, updatedAt: now })),
     suppliers: [],
+    batches: [],
     movements: [],
     priceChanges: [],
     activity: [],

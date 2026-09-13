@@ -4,6 +4,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { Badge, CategoryChip } from '@/components/ui/Card';
 import { useStore } from '@/context/StoreContext';
+import { ProductBatches } from '@/components/batches/ProductBatches';
 import { useCurrency } from '@/hooks/useCurrency';
 import { toProductView } from '@/services/productService';
 import { UNITS, type Product } from '@/types';
@@ -30,7 +31,7 @@ export function ProductDetailModal({
   onDuplicate,
   onDelete,
 }: ProductDetailModalProps) {
-  const { categories, suppliers, priceHistoryFor, movementsFor } = useStore();
+  const { categories, suppliers, batches, priceHistoryFor, movementsFor } = useStore();
   const { money } = useCurrency();
 
   const view = useMemo(
@@ -47,6 +48,9 @@ export function ProductDetailModal({
   );
 
   if (!product || !view) return null;
+
+  // Con lotes, el stock que se ve arriba es el que sale de ellos.
+  const conLotes = batches.some((b) => b.productId === product.id);
 
   const unitLabel = UNITS.find((u) => u.value === product.unit)?.label ?? product.unit;
 
@@ -106,6 +110,11 @@ export function ProductDetailModal({
             <p className="mt-1 text-xs font-medium text-brand-600 dark:text-brand-400">
               Mínimo: {formatNumber(product.minStock)} · Tocá para ajustar
             </p>
+            {conLotes && (
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                Sale de la suma de sus lotes.
+              </p>
+            )}
           </button>
         </div>
 
@@ -161,6 +170,8 @@ export function ProductDetailModal({
             {formatDateTime(product.updatedAt)}
           </div>
         </dl>
+
+        <ProductBatches product={product} />
 
         {prices.length > 0 && (
           <section>

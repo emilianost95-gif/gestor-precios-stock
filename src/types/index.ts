@@ -63,6 +63,56 @@ export const MOVEMENT_TYPES: { value: MovementType; label: string; sign: 1 | -1 
   { value: 'devolucion', label: 'Devolución', sign: 1 },
 ];
 
+/**
+ * Lote de mercadería.
+ *
+ * Un lote es una tanda concreta que entró al inventario a un costo concreto.
+ * Es opcional: un producto puede no tener lotes y funcionar exactamente como
+ * antes. Cuando SÍ los tiene, `Product.stock` pasa a ser el reflejo de la suma
+ * de sus lotes disponibles (ver `docs` de `batchService`).
+ */
+export interface Batch extends BaseEntity {
+  productId: string;
+  /** Correlativo legible dentro del producto: "#001", "#002"… */
+  code: string;
+  /** Cantidad con la que entró el lote. No cambia nunca. */
+  initialQuantity: number;
+  /** Cantidad que todavía queda. Es lo que se descuenta al vender. */
+  availableQuantity: number;
+  /** Costo de adquisición de ESTA tanda. */
+  unitCost: number;
+  /** Fecha de ingreso al inventario. Es la que ordena FIFO/LIFO. */
+  receivedAt: string; // ISO 8601
+  /** Opcional: hay productos que no vencen. */
+  expiresAt?: string; // ISO 8601
+  /** Número de lote que viene impreso del proveedor, si lo hay. */
+  supplierBatchNumber?: string;
+  /** Factura, guía o referencia de la compra que originó el lote. */
+  purchaseReference?: string;
+  supplierId: string | null;
+  /** true cuando el lote se creó al migrar stock que ya existía sin lotes. */
+  isInitial?: boolean;
+}
+
+/** Método de consumo de lotes. */
+export type BatchMethod = 'FIFO' | 'LIFO';
+
+export const BATCH_METHODS: { value: BatchMethod; label: string; help: string }[] = [
+  { value: 'FIFO', label: 'FIFO', help: 'Sale primero el stock más antiguo.' },
+  { value: 'LIFO', label: 'LIFO', help: 'Sale primero el stock más reciente.' },
+];
+
+/** Estado de un lote respecto de su vencimiento. */
+export type BatchStatus = 'vencido' | 'por-vencer' | 'vigente' | 'sin-vencimiento' | 'agotado';
+
+/** De qué lote salió (o entró) cada unidad de un movimiento. */
+export interface MovementBatchLine {
+  batchId: string;
+  batchCode: string;
+  quantity: number;
+  unitCost: number;
+}
+
 export interface StockMovement extends BaseEntity {
   productId: string;
   productName: string; // desnormalizado: el historial sobrevive al borrado del producto
@@ -72,6 +122,14 @@ export interface StockMovement extends BaseEntity {
   resultingStock: number;
   note?: string;
   date: string; // ISO 8601
+  /**
+   * Lotes afectados por este movimiento. Ausente en los movimientos previos a
+   * la existencia de lotes y en los productos que no los usan: esos siguen
+   * siendo válidos y se muestran igual.
+   */
+  batchLines?: MovementBatchLine[];
+  /** Costo real de la mercadería movida, calculado desde los lotes. */
+  totalCost?: number;
 }
 
 export interface PriceChange extends BaseEntity {
@@ -99,7 +157,12 @@ export type ActivityKind =
   | 'datos.importados'
   | 'datos.restaurados'
   | 'datos.limpiados'
-  | 'datos.demo';
+  | 'datos.demo'
+  | 'lote.creado'
+  | 'lote.editado'
+  | 'lote.eliminado'
+  | 'lote.consumido'
+  | 'lotes.migrados';
 
 export interface ActivityLog extends BaseEntity {
   kind: ActivityKind;
@@ -139,6 +202,10 @@ export interface Settings {
   defaultMinStock: number;
   lowStockAlerts: boolean;
   confirmBeforeDelete: boolean;
+  /** Orden en que salen los lotes. Ver BATCH_METHODS. */
+  batchMethod: BatchMethod;
+  /** Con cuántos días de anticipación avisar que un lote vence. */
+  expiryAlertDays: number;
   updatedAt: string;
 }
 
@@ -149,6 +216,8 @@ export interface DatabaseSnapshot {
   products: Product[];
   categories: Category[];
   suppliers: Supplier[];
+  /** Vacío en respaldos anteriores a la v2. La app lo tolera. */
+  batches: Batch[];
   movements: StockMovement[];
   priceChanges: PriceChange[];
   activity: ActivityLog[];
@@ -182,6 +251,9 @@ export interface ProductView extends Product {
   isLowStock: boolean;
   isOutOfStock: boolean;
 }
+
+/** Actividad: los lotes también dejan rastro. */
+
 
 export interface DashboardStats {
   totalProducts: number;

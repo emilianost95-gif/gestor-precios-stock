@@ -131,7 +131,7 @@ export function HistoryPage() {
               type="button"
               onClick={() => setFilter(f.value)}
               aria-pressed={filter === f.value}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition focus-ring ${
+              className={`inline-flex min-h-[36px] items-center rounded-lg px-3 py-2 text-xs font-semibold transition focus-ring ${
                 filter === f.value
                   ? 'bg-brand-600 text-white'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
