@@ -1,14 +1,24 @@
 import { CURRENCIES, type CurrencyCode } from '@/types';
 
-/** Formatea un monto según la moneda configurada. CLP no usa decimales. */
+/**
+ * Formatea un monto según la moneda configurada. CLP no usa decimales.
+ *
+ * El signo va ANTES del símbolo: "-$1.000", no "$-1.000". Antes de que
+ * existieran las utilidades negativas ningún monto de la app podía ser menor
+ * que cero y la diferencia no se notaba; en una pérdida, "$-1.000" se lee mal.
+ *
+ * Un monto que redondea a cero no lleva signo: "-$0" no significa nada.
+ */
 export function formatMoney(value: number, currency: CurrencyCode = 'CLP'): string {
   const cfg = CURRENCIES[currency] ?? CURRENCIES.CLP;
   const safe = Number.isFinite(value) ? value : 0;
+  const redondeaACero = Math.abs(safe) < 0.5 / 10 ** cfg.decimals;
+  const negativo = safe < 0 && !redondeaACero;
   const formatted = new Intl.NumberFormat(cfg.locale, {
     minimumFractionDigits: cfg.decimals,
     maximumFractionDigits: cfg.decimals,
-  }).format(safe);
-  return `${cfg.symbol}${formatted}`;
+  }).format(Math.abs(safe));
+  return `${negativo ? '-' : ''}${cfg.symbol}${formatted}`;
 }
 
 /** Formatea un número simple (stock, cantidades). */
@@ -21,9 +31,18 @@ export function formatNumber(value: number, locale = 'es-CL'): string {
   }).format(safe);
 }
 
+/**
+ * Porcentaje con un decimal, con coma.
+ *
+ * La coma no es un capricho: en la misma pantalla conviven "$33.000" (que ya
+ * viene con separadores en es-CL) y el margen. Mezclar "33.000" con "47.3"
+ * obliga a leer dos veces para saber qué es cada punto.
+ */
 export function formatPercent(value: number): string {
   if (!Number.isFinite(value)) return '0%';
-  return `${value.toFixed(1).replace('.0', '')}%`;
+  const fixed = value.toFixed(1).replace(/\.0$/, '');
+  const conComa = fixed.replace('.', ',');
+  return `${conComa === '-0' ? '0' : conComa}%`;
 }
 
 const DATE_FMT = new Intl.DateTimeFormat('es-CL', {

@@ -1,11 +1,12 @@
+import { Suspense } from 'react';
 import { Outlet } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 import { BottomNav } from './BottomNav';
 import { DemoModeBar } from '@/components/DemoModeBar';
 import { CopilotLauncher } from '@/components/copilot/CopilotLauncher';
-import { CopilotPanel } from '@/components/copilot/CopilotPanel';
-import { TourOverlay } from '@/components/tour/TourOverlay';
+import { CopilotPanelHost, TourOverlayHost } from '@/components/LazyHosts';
+import { PageSkeleton } from '@/components/ui/Skeleton';
 
 export function AppLayout() {
   return (
@@ -28,15 +29,19 @@ export function AppLayout() {
         >
           <div className="mx-auto w-full max-w-6xl space-y-4 sm:space-y-5">
             <DemoModeBar />
-            <Outlet />
+            {/* Cada pantalla llega en su propio chunk; el esqueleto cubre el
+                instante de descarga sin que se mueva el resto del armazón. */}
+            <Suspense fallback={<PageSkeleton />}>
+              <Outlet />
+            </Suspense>
           </div>
         </main>
       </div>
 
       <BottomNav />
       <CopilotLauncher />
-      <CopilotPanel />
-      <TourOverlay />
+      <CopilotPanelHost />
+      <TourOverlayHost />
     </div>
   );
 }

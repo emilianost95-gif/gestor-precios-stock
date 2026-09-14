@@ -75,8 +75,10 @@ export interface MovementResult {
   ok: boolean;
   /** Mensaje listo para mostrarle al usuario cuando `ok` es false. */
   error?: string;
-  /** Costo real de la mercadería movida, si el producto usa lotes. */
+  /** Costo de la mercadería movida. */
   totalCost?: number;
+  /** Monto facturado, en ventas y devoluciones. */
+  totalRevenue?: number;
   previousStock?: number;
   resultingStock?: number;
 }
@@ -125,6 +127,13 @@ interface StoreActions {
     quantity: number;
     /** Sólo para 'ajuste': valor absoluto al que se fija el stock. */
     absoluteStock?: number;
+    /**
+     * Precio unitario aplicado. En ventas y devoluciones es el precio al que
+     * se vendió de verdad; si no se pasa, se usa el precio de lista del
+     * producto en este momento. Queda guardado en el movimiento para que el
+     * informe financiero no tenga que recalcularlo con precios de hoy.
+     */
+    unitPrice?: number;
     note?: string;
     /** Datos del lote a crear, en las entradas de productos con lotes. */
     batch?: Omit<NewBatchInput, 'productId' | 'quantity'>;
@@ -350,6 +359,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           resultingStock: product.stock,
           note: 'Stock inicial',
           date,
+          // El stock inicial es mercadería que costó plata: se registra para
+          // que la inversión del período no aparezca en cero.
+          totalCost: Math.round(product.stock * (product.purchasePrice || 0) * 100) / 100,
+          costBasis: 'costo-actual',
+          unitPrice: product.purchasePrice || undefined,
           createdAt: date,
           updatedAt: date,
         });
@@ -365,9 +379,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const previous = products.find((p) => p.id === id);
       if (!previous) return;
 
+      /*
+       * Si el producto trabaja con lotes, su stock lo mandan los lotes y NO se
+       * puede escribir desde el formulario: se ignora lo que venga en `input`
+       * y se conserva la suma de los lotes. Sin esta guarda, editar un producto
+       * dejaba el stock descuadrado respecto de sus lotes.
+       */
+      const conLotes = usesBatches(batches, id);
+      const stock = conLotes ? batchStockOf(batches, id) : input.stock;
+
       setProducts((prev) =>
         prev.map((p) =>
-          p.id === id ? { ...p, ...input, id: p.id, createdAt: p.createdAt, updatedAt: date } : p,
+          p.id === id
+            ? { ...p, ...input, stock, id: p.id, createdAt: p.createdAt, updatedAt: date }
+            : p,
         ),
       );
 
@@ -384,17 +409,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         });
       }
 
-      if (previous.stock !== input.stock) {
+      if (previous.stock !== stock) {
         pushMovement({
           id: createId('mov'),
           productId: id,
           productName: input.name,
           type: 'ajuste',
-          quantity: Math.abs(input.stock - previous.stock),
+          quantity: Math.abs(stock - previous.stock),
           previousStock: previous.stock,
-          resultingStock: input.stock,
+          resultingStock: stock,
           note: 'Ajuste desde la edición del producto',
           date,
+          totalCost:
+            Math.round(Math.abs(stock - previous.stock) * (input.purchasePrice || 0) * 100) / 100,
+          costBasis: 'costo-actual',
+          unitPrice: input.purchasePrice || undefined,
           createdAt: date,
           updatedAt: date,
         });
@@ -402,7 +431,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
       log('producto.editado', `Se editó el producto ${input.name}`, id);
     },
-    [products, log, pushMovement, pushPriceChange],
+    [products, batches, log, pushMovement, pushPriceChange],
   );
 
   const deleteProduct = useCallback<StoreActions['deleteProduct']>(
@@ -469,13 +498,39 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* Stock                                                               */
   /* ------------------------------------------------------------------ */
   const registerMovement = useCallback<StoreActions['registerMovement']>(
-    ({ productId, type, quantity, absoluteStock, note, batch: batchInput, originalBatchId }) => {
+    ({
+      productId,
+      type,
+      quantity,
+      absoluteStock,
+      unitPrice,
+      note,
+      batch: batchInput,
+      originalBatchId,
+    }) => {
       const product = products.find((p) => p.id === productId);
       if (!product) return { ok: false, error: 'No se encontró el producto.' };
 
       const date = nowISO();
       const method = batchMethodOf(settings);
       const withBatches = usesBatches(batches, productId);
+
+      /*
+       * Precio al que se movió la mercadería.
+       *
+       * Sólo tiene sentido donde hay dinero de por medio: una venta factura y
+       * una devolución devuelve plata. Una entrada o un ajuste no facturan
+       * nada. Si el modal no manda un precio, se toma el de lista de HOY, que
+       * es el mejor dato disponible en ese instante — y una vez guardado ya no
+       * se mueve nunca más, aunque el precio del producto cambie mañana.
+       */
+      const money2 = (n: number) => Math.round(n * 100) / 100;
+      const appliedPrice =
+        type === 'venta' || type === 'devolucion'
+          ? Number.isFinite(unitPrice) && (unitPrice as number) >= 0
+            ? (unitPrice as number)
+            : product.salePrice
+          : undefined;
 
       // Con lotes, el stock del que se parte es el de los lotes: es la fuente
       // de verdad para esos productos.
@@ -501,9 +556,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const realQuantity =
           type === 'ajuste' ? Math.abs(safeResulting - previousStock) : quantity;
 
+        /*
+         * Sin lotes no hay costo real por tanda, pero eso no es motivo para no
+         * registrar nada: se guarda el costo de compra vigente y se marca de
+         * dónde salió (`costo-actual`). El informe financiero suma igual y
+         * avisa en pantalla qué parte del cálculo es aproximada. Antes de esto
+         * los movimientos de un producto sin lotes no tenían ningún dato
+         * económico y la utilidad no se podía calcular de ninguna manera.
+         */
+        const unitCost = Number.isFinite(product.purchasePrice) ? product.purchasePrice : 0;
+        const totalCost = money2(realQuantity * unitCost);
+
         setProducts((prev) =>
           prev.map((p) => (p.id === productId ? { ...p, stock: safeResulting, updatedAt: date } : p)),
         );
+        const totalRevenue =
+          appliedPrice === undefined ? undefined : money2(realQuantity * appliedPrice);
         pushMovement({
           id: createId('mov'),
           productId,
@@ -514,11 +582,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           resultingStock: safeResulting,
           note,
           date,
+          totalCost,
+          costBasis: 'costo-actual',
+          unitPrice: appliedPrice ?? (unitCost || undefined),
+          totalRevenue,
           createdAt: date,
           updatedAt: date,
         });
         logMovement(type, product.name, realQuantity, safeResulting, productId);
-        return { ok: true, previousStock, resultingStock: safeResulting };
+        return {
+          ok: true,
+          previousStock,
+          resultingStock: safeResulting,
+          totalCost,
+          totalRevenue,
+        };
       }
 
       /* ---------------- Con lotes: planificar y recién ahí aplicar ---------- */
@@ -572,6 +650,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // El stock del producto se deriva de los lotes, nunca se escribe a mano.
       const finalStock = batchStockOf(nextBatches, productId);
       const realQuantity = Math.abs(finalStock - previousStock);
+      const totalRevenue =
+        appliedPrice === undefined ? undefined : money2(realQuantity * appliedPrice);
 
       setBatches(nextBatches);
       setProducts((prev) =>
@@ -589,11 +669,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         date,
         batchLines: lines,
         totalCost,
+        // Acá el costo sí es el real de las tandas que se movieron.
+        costBasis: 'lote',
+        unitPrice:
+          appliedPrice ??
+          (totalCost !== undefined && realQuantity > 0 ? money2(totalCost / realQuantity) : undefined),
+        totalRevenue,
         createdAt: date,
         updatedAt: date,
       });
       logMovement(type, product.name, realQuantity, finalStock, productId);
-      return { ok: true, previousStock, resultingStock: finalStock, totalCost };
+      return { ok: true, previousStock, resultingStock: finalStock, totalCost, totalRevenue };
     },
     [products, batches, settings, logMovement, pushMovement],
   );
@@ -640,6 +726,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           { batchId: nuevo.id, batchCode: nuevo.code, quantity: nuevo.initialQuantity, unitCost: nuevo.unitCost },
         ],
         totalCost: Math.round(nuevo.initialQuantity * nuevo.unitCost * 100) / 100,
+        costBasis: 'lote',
+        unitPrice: nuevo.unitCost,
         createdAt: date,
         updatedAt: date,
       });
@@ -1065,6 +1153,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 ? `Importación CSV — se sumaron ${row.stock} al stock`
                 : `Importación CSV — stock ajustado a ${item.resultingStock}`,
               date,
+              totalCost:
+                Math.round(
+                  Math.abs(item.resultingStock - previous.stock) * (row.purchasePrice || 0) * 100,
+                ) / 100,
+              costBasis: 'costo-actual',
+              unitPrice: row.purchasePrice || undefined,
               createdAt: date,
               updatedAt: date,
             });
@@ -1103,6 +1197,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             resultingStock: product.stock,
             note: 'Stock inicial (importación CSV)',
             date,
+            totalCost: Math.round(product.stock * (product.purchasePrice || 0) * 100) / 100,
+            costBasis: 'costo-actual',
+            unitPrice: product.purchasePrice || undefined,
             createdAt: date,
             updatedAt: date,
           });

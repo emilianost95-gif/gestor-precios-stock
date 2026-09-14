@@ -15,5 +15,18 @@ export default defineConfig(() => ({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        /*
+         * React y el router cambian mucho menos que el código de la app, así
+         * que van en su propio archivo: al publicar una versión nueva, el
+         * navegador vuelve a bajar sólo lo que cambió y no los 140 kB de
+         * siempre.
+         */
+        manualChunks: {
+          vendor: ['react', 'react-dom', 'react-router-dom'],
+        },
+      },
+    },
   },
 }));

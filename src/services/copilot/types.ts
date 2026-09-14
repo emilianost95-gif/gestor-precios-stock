@@ -212,6 +212,7 @@ export type ScreenId =
   | 'categorias'
   | 'proveedores'
   | 'historial'
+  | 'finanzas'
   | 'configuracion'
   | 'otra';
 
@@ -229,6 +230,8 @@ export interface CopilotUiContext {
   stockFilter?: string;
   /** Pestaña activa en Stock. */
   tab?: string;
+  /** Período elegido en Finanzas ("Este mes", "Últimos 7 días"…). */
+  periodo?: string;
 }
 
 export interface CopilotMessage {

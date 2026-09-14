@@ -113,6 +113,17 @@ export interface MovementBatchLine {
   unitCost: number;
 }
 
+/**
+ * De dónde salió el costo de la mercadería de un movimiento.
+ *
+ * La diferencia importa: `lote` es el costo REAL de las unidades que salieron,
+ * porque cada tanda guarda lo que se pagó por ella. `costo-actual` es una
+ * aproximación tomada del `purchasePrice` del producto en ese momento, que es
+ * lo mejor disponible cuando el producto no trabaja con lotes. Un informe que
+ * mezcle los dos sin avisar miente, así que el dato viaja con el movimiento.
+ */
+export type CostBasis = 'lote' | 'costo-actual';
+
 export interface StockMovement extends BaseEntity {
   productId: string;
   productName: string; // desnormalizado: el historial sobrevive al borrado del producto
@@ -128,8 +139,21 @@ export interface StockMovement extends BaseEntity {
    * siendo válidos y se muestran igual.
    */
   batchLines?: MovementBatchLine[];
-  /** Costo real de la mercadería movida, calculado desde los lotes. */
+  /** Costo de la mercadería movida. Ver `costBasis` para saber qué tan exacto es. */
   totalCost?: number;
+  /**
+   * Precio unitario aplicado en el momento del movimiento.
+   *
+   * En una venta es el precio al que se vendió de verdad — que no siempre es
+   * el precio de lista, y que además cambia con el tiempo. Guardarlo acá es lo
+   * que permite responder "cuánto facturé el mes pasado" sin recalcular con
+   * los precios de hoy. En una entrada es el costo unitario de esa compra.
+   */
+  unitPrice?: number;
+  /** Dinero que entró por este movimiento. Sólo en ventas. */
+  totalRevenue?: number;
+  /** Origen del costo: lotes reales o costo actual del producto. */
+  costBasis?: CostBasis;
 }
 
 export interface PriceChange extends BaseEntity {

@@ -4,6 +4,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { SelectField, TextAreaField, TextField } from '@/components/ui/Field';
 import { useStore, type ProductInput } from '@/context/StoreContext';
+import { batchStockOf, usesBatches } from '@/services/batchService';
 import { useToast } from '@/context/ToastContext';
 import { useCurrency } from '@/hooks/useCurrency';
 import { UNITS, type Product, type UnitOfMeasure } from '@/types';
@@ -49,12 +50,15 @@ function toFormValues(product: Product): ProductFormValues {
 }
 
 export function ProductFormModal({ open, onClose, product }: ProductFormModalProps) {
-  const { products, categories, suppliers, settings, createProduct, updateProduct, createCategory } =
+  const { products, categories, suppliers, batches, settings, createProduct, updateProduct, createCategory } =
     useStore();
   const toast = useToast();
   const { money, symbol } = useCurrency();
 
   const isEditing = Boolean(product);
+  // Un producto con lotes no puede tener su stock editado a mano.
+  const conLotes = Boolean(product && usesBatches(batches, product.id));
+  const stockDeLotes = product ? batchStockOf(batches, product.id) : 0;
   const [values, setValues] = useState<ProductFormValues>(() => emptyValues(settings.defaultMinStock));
   const [errors, setErrors] = useState<Partial<Record<keyof ProductFormValues, string>>>({});
   const [saving, setSaving] = useState(false);
@@ -258,13 +262,24 @@ export function ProductFormModal({ open, onClose, product }: ProductFormModalPro
             </div>
           )}
 
+          {/*
+            Con lotes, el stock lo mandan los lotes. Se muestra pero no se
+            edita acá: cambiarlo a mano dejaría el producto descuadrado
+            respecto de sus tandas. El store también lo protege por su cuenta.
+          */}
           <TextField
             label="Stock actual"
-            required
+            required={!conLotes}
+            disabled={conLotes}
             inputMode="decimal"
-            value={values.stock}
+            value={conLotes ? String(stockDeLotes) : values.stock}
             onChange={(e) => set('stock', e.target.value)}
-            error={errors.stock}
+            error={conLotes ? undefined : errors.stock}
+            hint={
+              conLotes
+                ? 'Lo definen los lotes de este producto. Para cambiarlo, ingresá o ajustá un lote desde la ficha.'
+                : undefined
+            }
           />
 
           <TextField

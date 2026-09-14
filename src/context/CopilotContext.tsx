@@ -16,23 +16,31 @@ import { useProductActions } from './ProductActionsContext';
 import { useTour } from './TourContext';
 import { useCurrency } from '@/hooks/useCurrency';
 import { useProductViews } from '@/hooks/useProducts';
+/*
+ * Se importa de cada módulo y NO del barril `@/services/copilot`.
+ *
+ * El barril reexporta el registro de herramientas y el motor local, que juntos
+ * son la parte más pesada del Copiloto. Al importar desde él, ese peso entraba
+ * en el chunk inicial aunque el usuario no abriera nunca el asistente. Yendo
+ * módulo por módulo, sólo entra lo que el armazón necesita de entrada.
+ */
 import {
   analyzeInventory,
-  askCopilot,
-  buildActionPreview,
   buildInsightCards,
-  getScreenSuggestions,
-  isAiBackendConfigured,
-  screenFromPath,
-  type ActionPreview,
-  type CopilotEffect,
-  type CopilotFinding,
-  type CopilotMessage,
-  type CopilotUiAction,
-  type CopilotUiContext,
   type InsightCard,
-  type ToolContext,
-} from '@/services/copilot';
+} from '@/services/copilot/insights';
+import { buildActionPreview } from '@/services/copilot/actions';
+import { getScreenSuggestions, screenFromPath } from '@/services/copilot/appContext';
+import { isAiBackendConfigured } from '@/services/copilot/copilotConfig';
+import type {
+  ActionPreview,
+  CopilotEffect,
+  CopilotFinding,
+  CopilotMessage,
+  CopilotUiAction,
+  CopilotUiContext,
+} from '@/services/copilot/types';
+import type { ToolContext } from '@/services/copilot/toolRegistry';
 import { createId, nowISO } from '@/utils/id';
 
 export type CopilotView = 'chat' | 'lecciones';
@@ -242,6 +250,9 @@ export function CopilotProvider({ children }: { children: ReactNode }) {
         .map((m) => ({ role: m.role, content: m.content }));
 
       try {
+        // El motor del Copiloto se descarga la primera vez que alguien
+        // pregunta algo, no al abrir la aplicación.
+        const { askCopilot } = await import('@/services/copilot/copilotClient');
         const reply = await askCopilot({ question: text, deps: ctx, history });
         const preview = reply.action ? buildActionPreview(reply.action, ctx.products, money) : undefined;
 

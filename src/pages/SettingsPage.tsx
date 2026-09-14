@@ -25,7 +25,7 @@ import { ImportCSVModal } from '@/components/products/ImportCSVModal';
 import { ExportCSVModal } from '@/components/products/ExportCSVModal';
 import { useStore } from '@/context/StoreContext';
 import { useCopilot } from '@/context/CopilotContext';
-import { COPILOT_API_URL } from '@/services/copilot';
+import { COPILOT_API_URL } from '@/services/copilot/copilotConfig';
 import { useToast } from '@/context/ToastContext';
 import { useConfirm } from '@/context/ConfirmContext';
 import {

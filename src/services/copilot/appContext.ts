@@ -7,6 +7,7 @@ export function screenFromPath(pathname: string): { screen: ScreenId; label: str
   if (pathname.startsWith('/categorias')) return { screen: 'categorias', label: 'Categorías' };
   if (pathname.startsWith('/proveedores')) return { screen: 'proveedores', label: 'Proveedores' };
   if (pathname.startsWith('/historial')) return { screen: 'historial', label: 'Historial' };
+  if (pathname.startsWith('/finanzas')) return { screen: 'finanzas', label: 'Finanzas' };
   if (pathname.startsWith('/configuracion')) return { screen: 'configuracion', label: 'Configuración' };
   if (pathname === '/' || pathname === '') return { screen: 'inicio', label: 'Panel principal' };
   return { screen: 'otra', label: 'la aplicación' };
@@ -48,6 +49,12 @@ export function getScreenSuggestions(ui: CopilotUiContext): CopilotUiAction[] {
         { label: 'Últimos cambios de precio', icon: 'precio', question: '¿Qué cambios de precio hice?' },
         { label: 'Resumen del inventario', icon: 'analizar', question: 'Resumen del inventario' },
       ];
+    case 'finanzas':
+      return [
+        { label: 'Productos más rentables', icon: 'precio', question: '¿Cuáles son mis productos más rentables?' },
+        { label: 'Resumen del inventario', icon: 'analizar', question: 'Resumen del inventario' },
+        { label: 'Qué reponer primero', icon: 'stock', question: '¿Qué productos debería reponer primero?' },
+      ];
     case 'configuracion':
       return [
         { label: 'Resumen del inventario', icon: 'analizar', question: 'Resumen del inventario' },
@@ -83,6 +90,10 @@ export function describeScreen(
         ? `Hay ${total} producto${total === 1 ? '' : 's'} que necesita${total === 1 ? '' : 'n'} atención en esta pantalla.`
         : 'Estás en Stock y alertas. Ahora mismo no hay nada urgente.';
     }
+    case 'finanzas':
+      return ui.periodo
+        ? `Estás mirando Finanzas para ${ui.periodo}. Lo que ves es utilidad bruta: no descuenta gastos del negocio.`
+        : 'Estás en Finanzas. Lo que ves es utilidad bruta: no descuenta gastos del negocio.';
     case 'categorias':
       return 'Estás en Categorías. Sirven para agrupar productos y filtrarlos rápido.';
     case 'proveedores':

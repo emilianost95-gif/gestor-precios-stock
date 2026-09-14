@@ -16,7 +16,13 @@ import {
   usesBatches,
 } from '@/services/batchService';
 import { MOVEMENT_TYPES, type MovementType, type Product } from '@/types';
-import { formatDate, formatDateTime, formatNumber } from '@/utils/format';
+import {
+  formatDate,
+  formatDateTime,
+  formatNumber,
+  formatPercent,
+  parseMoneyInput,
+} from '@/utils/format';
 import { validateQuantityInput } from '@/utils/validation';
 
 interface StockMovementModalProps {
@@ -47,6 +53,21 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
   const [type, setType] = useState<MovementType>('entrada');
   const [note, setNote] = useState('');
   const [error, setError] = useState<string | undefined>();
+  /** Datos del lote que se crea en una entrada de un producto con lotes. */
+  const [batchCost, setBatchCost] = useState('');
+  const [batchExpiry, setBatchExpiry] = useState('');
+  /** Devoluciones: de qué lote salió originalmente. Vacío = no se sabe. */
+  const [originalBatchId, setOriginalBatchId] = useState('');
+  /**
+   * Precio al que se vende de verdad.
+   *
+   * Arranca en el precio de lista, pero se puede corregir: en un almacén se
+   * hace descuento, se redondea y se vende por mayor. Lo que se escriba acá es
+   * lo que va a quedar guardado en el movimiento, y es de donde sale después
+   * la facturación del período. Si se dejara siempre el precio de lista, el
+   * informe financiero estaría contando plata que nunca entró.
+   */
+  const [salePrice, setSalePrice] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -56,6 +77,10 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
     setQuantity('1');
     setNote('');
     setError(undefined);
+    setBatchCost(String(product.purchasePrice));
+    setBatchExpiry('');
+    setOriginalBatchId('');
+    setSalePrice(String(product.salePrice));
     const timer = window.setTimeout(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
@@ -91,10 +116,47 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
     return planConsumption(batches, product.id, cantidad, method);
   }, [product, conLotes, quantity, mode, stockLotes, batches, method]);
 
+  const lotesDelProducto = useMemo(
+    () => (product ? batches.filter((b) => b.productId === product.id) : []),
+    [batches, product],
+  );
+
   const loteSugerido = useMemo(() => {
     if (!salida || salida.lines.length === 0) return null;
     return batches.find((b) => b.id === salida.lines[0].batchId) ?? null;
   }, [salida, batches]);
+
+  /**
+   * Cuánto deja esta venta, calculado antes de aplicarla.
+   *
+   * El costo sale de los lotes cuando el producto los usa (`salida.totalCost`,
+   * que ya es el costo real de las unidades que van a salir según FIFO/LIFO) y
+   * del costo de compra vigente cuando no. `exacto` distingue las dos cosas
+   * para no mostrar como certeza lo que es una aproximación.
+   */
+  const utilidad = useMemo(() => {
+    if (!product) return null;
+    const esVenta = mode === 'restar' && type === 'venta';
+    if (!esVenta) return null;
+    const unidades = Number(quantity.replace(',', '.'));
+    if (!Number.isFinite(unidades) || unidades <= 0) return null;
+    const precio = parseMoneyInput(salePrice);
+    if (!Number.isFinite(precio) || precio < 0) return null;
+
+    const ingreso = unidades * precio;
+    const costo =
+      conLotes && salida && salida.ok
+        ? salida.totalCost
+        : unidades * (Number.isFinite(product.purchasePrice) ? product.purchasePrice : 0);
+    const bruta = ingreso - costo;
+    return {
+      ingreso,
+      costo,
+      bruta,
+      margen: ingreso > 0 ? (bruta / ingreso) * 100 : 0,
+      exacto: conLotes && !!salida?.ok,
+    };
+  }, [product, mode, type, quantity, salePrice, conLotes, salida]);
 
   if (!product) return null;
 
@@ -160,11 +222,32 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
       return;
     }
 
+    const esEntrada = mode === 'sumar';
+    const precioAplicado = type === 'venta' || type === 'devolucion' ? parseMoneyInput(salePrice) : NaN;
+    if ((type === 'venta' || type === 'devolucion') && !Number.isFinite(precioAplicado)) {
+      setError('Ingresá un precio válido para la venta.');
+      return;
+    }
+    if (Number.isFinite(precioAplicado) && precioAplicado < 0) {
+      setError('El precio no puede ser negativo.');
+      return;
+    }
+
     const result = registerMovement({
       productId: product.id,
       type,
       quantity: parsed.value,
+      unitPrice: Number.isFinite(precioAplicado) ? precioAplicado : undefined,
       note: note.trim() || undefined,
+      // Sólo aplican en entradas de productos que trabajan con lotes.
+      batch:
+        conLotes && esEntrada && type !== 'devolucion'
+          ? {
+              unitCost: parseMoneyInput(batchCost),
+              expiresAt: batchExpiry ? new Date(`${batchExpiry}T23:59:59`).toISOString() : undefined,
+            }
+          : undefined,
+      originalBatchId: conLotes && type === 'devolucion' && originalBatchId ? originalBatchId : undefined,
     });
     if (!result.ok) {
       // El store ya validó contra los lotes: no se ejecutó nada.
@@ -177,9 +260,11 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
       'Stock actualizado',
       [
         `${product.name}: ${formatNumber(product.stock)} ${sign}${formatNumber(parsed.value)} → ${formatNumber(result.resultingStock ?? resulting)}`,
-        result.totalCost !== undefined && result.totalCost > 0
-          ? `Costo de la mercadería: ${money(result.totalCost)}`
-          : '',
+        type === 'venta' && result.totalRevenue !== undefined && result.totalCost !== undefined
+          ? `Utilidad bruta: ${money(result.totalRevenue - result.totalCost)}`
+          : result.totalCost !== undefined && result.totalCost > 0
+            ? `Costo de la mercadería: ${money(result.totalCost)}`
+            : '',
       ]
         .filter(Boolean)
         .join(' · '),
@@ -340,17 +425,165 @@ export function StockMovementModal({ open, onClose, product }: StockMovementModa
           </div>
         )}
 
+        {(type === 'venta' || type === 'devolucion') && (
+          /*
+           * Precio real de la operación.
+           *
+           * Se muestra en las dos direcciones a propósito: una devolución que
+           * no registra a cuánto se había vendido deja la facturación del
+           * período inflada por una venta que se deshizo.
+           */
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="precio-venta"
+              className="text-sm font-medium text-slate-700 dark:text-slate-300"
+            >
+              {type === 'venta' ? 'Precio de venta por unidad' : 'Precio al que se había vendido'}
+            </label>
+            <input
+              id="precio-venta"
+              inputMode="decimal"
+              autoComplete="off"
+              value={salePrice}
+              onChange={(e) => {
+                setSalePrice(e.target.value);
+                setError(undefined);
+              }}
+              className="h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm tabular-nums text-slate-900 focus-ring dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              {type === 'venta'
+                ? `Precio de lista: ${money(product.salePrice)}. Si hiciste descuento, corregilo acá: se guarda en el movimiento y es lo que después suma en Finanzas.`
+                : 'Se resta de la facturación del período, así la devolución no queda contada como venta.'}
+            </p>
+
+            {utilidad && (
+              <div className="mt-1 rounded-xl bg-slate-50 px-3 py-2.5 dark:bg-slate-800/60">
+                <dl className="grid grid-cols-3 gap-2 text-center">
+                  <div className="min-w-0">
+                    <dt className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Ingreso
+                    </dt>
+                    <dd className="truncate text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {money(utilidad.ingreso)}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Costo
+                    </dt>
+                    <dd className="truncate text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {money(utilidad.costo)}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Utilidad
+                    </dt>
+                    <dd
+                      className={`truncate text-sm font-semibold tabular-nums ${
+                        utilidad.bruta < 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {money(utilidad.bruta)}
+                    </dd>
+                  </div>
+                </dl>
+                <p className="mt-1.5 text-center text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  Margen {formatPercent(utilidad.margen)} ·{' '}
+                  {utilidad.exacto
+                    ? 'costo real de los lotes que salen'
+                    : 'costo estimado con el precio de compra actual'}
+                </p>
+                {utilidad.bruta < 0 && (
+                  <p className="mt-1.5 rounded-lg bg-red-50 px-2.5 py-1.5 text-center text-[11px] font-medium text-red-800 dark:bg-red-950/50 dark:text-red-300">
+                    A este precio estarías vendiendo por debajo del costo.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {conLotes && (
           <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
             <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
               Lotes · método {method}
             </p>
 
-            {salida === null ? (
+            {mode === 'sumar' && type === 'devolucion' ? (
+              /* Devolución: si se sabe de qué lote salió, la mercadería vuelve
+                 a ESE lote y recupera su costo original. */
+              <div className="mt-2 flex flex-col gap-1.5">
+                <label
+                  htmlFor="lote-original"
+                  className="text-sm font-medium text-slate-700 dark:text-slate-300"
+                >
+                  ¿De qué lote había salido?
+                </label>
+                <select
+                  id="lote-original"
+                  value={originalBatchId}
+                  onChange={(e) => setOriginalBatchId(e.target.value)}
+                  className="h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-ring dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                >
+                  <option value="">No sé — crear un lote de devolución</option>
+                  {lotesDelProducto.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      Lote {b.code} · {money(b.unitCost)} c/u · recibido {formatDate(b.receivedAt)}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  {originalBatchId
+                    ? 'Vuelve a ese lote con su costo original, así la ganancia queda bien calculada.'
+                    : `Se crea un lote de devolución al costo actual del producto (${money(product.purchasePrice)}).`}
+                </p>
+              </div>
+            ) : mode === 'sumar' ? (
+              /* Entrada: cada compra entra en su propio lote, con su costo. */
+              <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="lote-costo"
+                    className="text-sm font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Costo por unidad
+                  </label>
+                  <input
+                    id="lote-costo"
+                    inputMode="decimal"
+                    value={batchCost}
+                    onChange={(e) => setBatchCost(e.target.value)}
+                    className="h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-ring dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="lote-vence"
+                    className="text-sm font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Vencimiento (opcional)
+                  </label>
+                  <input
+                    id="lote-vence"
+                    type="date"
+                    value={batchExpiry}
+                    onChange={(e) => setBatchExpiry(e.target.value)}
+                    className="h-11 rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus-ring dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400 sm:col-span-2">
+                  Esta entrada crea un lote nuevo. Dos compras a distinto costo no se promedian: quedan
+                  separadas, y por eso el costo de cada venta se puede calcular de verdad.
+                </p>
+              </div>
+            ) : salida === null ? (
               <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                 Este producto trabaja con lotes: {formatNumber(stockLotes)} unidades repartidas en sus
-                tandas. Al agregar stock se crea un lote nuevo con el costo actual; para cargar un costo o
-                un vencimiento distintos, usá <strong>Ingresar lote</strong> desde la ficha del producto.
+                tandas.
               </p>
             ) : !salida.ok ? (
               <p className="mt-1.5 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-800 dark:bg-red-950/50 dark:text-red-300">

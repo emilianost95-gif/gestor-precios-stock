@@ -11,6 +11,7 @@ export { TOOLS, runTool, isToolName, describeTools } from './toolRegistry';
 export type { CopilotTool, ToolArgs, ToolContext, ToolName, ToolResult } from './toolRegistry';
 export { answerLocally, resolveIntent } from './localEngine';
 export type { EngineDeps } from './localEngine';
-export { askCopilot, isAiBackendConfigured, COPILOT_API_URL } from './copilotClient';
+export { askCopilot } from './copilotClient';
+export { isAiBackendConfigured, COPILOT_API_URL } from './copilotConfig';
 export { LESSONS, getLesson, lessonProgress } from './tours';
 export type { Lesson, LessonId, TourStep } from './tours';

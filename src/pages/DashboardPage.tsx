@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -9,6 +10,7 @@ import {
   PackageX,
   Sparkles,
   TrendingUp,
+  Wallet,
 } from 'lucide-react';
 import { Card, CardHeader } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -22,10 +24,11 @@ import { useDashboardData } from '@/hooks/useProducts';
 import { useCurrency } from '@/hooks/useCurrency';
 import { useStore } from '@/context/StoreContext';
 import { useProductActions } from '@/context/ProductActionsContext';
-import { formatNumber, formatRelative } from '@/utils/format';
+import { resolvePeriod, summarizeFinance } from '@/services/financeService';
+import { formatNumber, formatPercent, formatRelative } from '@/utils/format';
 
 export function DashboardPage() {
-  const { loading, settings, enterDemoMode } = useStore();
+  const { loading, settings, enterDemoMode, movements, products } = useStore();
   const { newProduct, editStock, editPrice } = useProductActions();
   const { money } = useCurrency();
   const {
@@ -37,6 +40,19 @@ export function DashboardPage() {
     movementSeries,
     recentActivity,
   } = useDashboardData();
+
+  /*
+   * Resultado del mes en curso.
+   *
+   * Se calcula acá, en el panel, porque es la pregunta que un almacenero se
+   * hace todos los días y no debería tener que ir a buscarla. El cálculo es
+   * barato (un recorrido de los movimientos del mes) y `financeService` no
+   * importa nada pesado, así que no engorda el chunk inicial.
+   */
+  const mes = useMemo(
+    () => summarizeFinance({ movements, products, range: resolvePeriod('mes') }),
+    [movements, products],
+  );
 
   if (loading) return <PageSkeleton />;
 
@@ -106,6 +122,29 @@ export function DashboardPage() {
           to="/stock"
         />
       </div>
+
+      {mes.salesCount > 0 && (
+        <Link
+          to="/finanzas"
+          className="flex min-w-0 items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-card transition hover:border-brand-300 hover:shadow-pop focus-ring dark:border-slate-800 dark:bg-slate-900 dark:hover:border-brand-800"
+        >
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+            <Wallet className="h-4 w-4" aria-hidden />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-xs font-medium text-slate-500 dark:text-slate-400">
+              Utilidad bruta de este mes
+            </span>
+            <span className="block truncate text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              {money(mes.profit)}{' '}
+              <span className="text-sm font-normal text-slate-400 dark:text-slate-500">
+                sobre {money(mes.revenue)} · margen {formatPercent(mes.marginPercent)}
+              </span>
+            </span>
+          </span>
+          <ArrowRight className="h-4 w-4 shrink-0 text-slate-400" aria-hidden />
+        </Link>
+      )}
 
       <CopilotInsights />
 
